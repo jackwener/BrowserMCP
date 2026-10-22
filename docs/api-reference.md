@@ -14,7 +14,7 @@ interface AgentApi {
     tabs_close(input: { tabIds: Array<string>; }): Promise<{ complete: boolean; results: Array<{ tabId: string; closed: boolean; } | { ok: false; error: Record<string, unknown>; tabId: string; closed: boolean; }>; }>;
     release_tab(input: { tabId: string; }): Promise<{ tabId: string; released: boolean; }>;
     tab_observe(input: { tabId: string; options?: { cursor?: string | undefined; mode?: "state" | "screenshot" | "both" | undefined; format?: "aria" | "dom" | undefined; target?: { ref?: string | number | undefined; selector?: string | undefined; within?: string | undefined; nth?: number | undefined; role?: string | undefined; name?: string | undefined; label?: string | undefined; text?: string | undefined; testid?: string | undefined; x?: number | undefined; y?: number | undefined; frame?: string | number | Array<string | number> | undefined; } | undefined; viewport?: boolean | undefined; includeFrames?: boolean | undefined; fullPage?: boolean | undefined; limit?: number | undefined; start?: number | undefined; } | undefined; }): Promise<{ scope?: "target" | "viewport" | "document"; complete?: boolean; webmcp?: PageToolsUpdate; nextCursor?: string; next?: { cursor: string; }; url: string | null; title: string | null; snapshotId?: string; image?: ImageValue; frames?: Array<ObservedFrame>; framesComplete?: boolean; metadataTruncated?: boolean; stateContinued?: boolean; stateContinues?: boolean; state?: string; dom?: DomSnapshot; warnings?: Array<string>; diff?: boolean; changed?: { added: number; removed: number; changed?: number; }; tabId: string; }>;
-    tab_act(input: { tabId: string; action: { [x: string]: unknown; }; }): Promise<{ action: ActAction; delivery: "applied" | "received" | "dispatched"; controlState: "verified" | "unverified"; network?: { afterSequence: number; cursor: number; }; effect?: "unknown" | "none" | "navigated" | "changed"; settled?: false; pendingRequests?: number; matches_n?: number; navigated?: boolean; url?: string; title?: string; timedOut?: boolean; ref?: string; filled?: boolean; verified?: boolean; actual?: string; checked?: boolean; changed?: boolean; selected?: Array<string>; files?: number; openedTabs?: Array<{ tab?: string; tabId: number; url?: string; title?: string; pending?: true; }>; download?: { tab: string; afterSequence: number; started: Array<{ seq: number; guid?: string; url: string; suggestedFilename: string; }>; }; method?: "dom"; tabId: string; }>;
+    tab_act(input: { tabId: string; action: { [x: string]: unknown; }; }): Promise<{ action: ActAction; delivery: "applied" | "received" | "dispatched"; controlState: "verified" | "unverified"; network?: { afterSequence: number; cursor: number; }; effect?: "unknown" | "none" | "navigated" | "changed"; settled?: false; pendingRequests?: number; matches_n?: number; navigated?: boolean; url?: string; title?: string; timedOut?: boolean; ref?: string; filled?: boolean; verified?: boolean; actual?: string; checked?: boolean; changed?: boolean; selected?: Array<string>; files?: number; openedTabs?: Array<{ tab?: string; tabId: number; url?: string; title?: string; pending?: true; kind?: "extension_popup" | "extension_window" | "extension_panel" | "little_window" | "peek"; extensionId?: string; extensionName?: string; }>; download?: { tab: string; afterSequence: number; started: Array<{ seq: number; guid?: string; url: string; suggestedFilename: string; }>; }; method?: "dom"; tabId: string; }>;
   };
   agent: { browsers: { getDefault(): Promise<Browser>; }; browser: Browser; documentation: { get(name: string): Promise<string | null>; }; };
   sites: Record<string, unknown> & { search(q: string, limit?: number): Promise<unknown>; list(): Promise<unknown>; enable(site: string, opts?: { write?: boolean; }): Promise<{ site: string; tools: Array<string>; }>; disable(site: string): Promise<boolean>; run(site: string, name: string, args?: Record<string, unknown>): Promise<unknown>; };
@@ -40,6 +40,10 @@ class Browser {
     describe(member: string): Promise<unknown>;
     watch(event: string, options?: StreamOptions): Promise<EventStream>;
   };
+  pending: { // What the browser is waiting on a decision for: a JavaScript dialog, a file chooser, an extension install, a site permission, an HTTP login, a certificate error, an external app. Each item lists its choices and answer fields; a js result carries `pending` while any are open.
+    list(): Promise<Array<PendingDecision>>;
+    resolve(id: string, answer: { [field: string]: unknown; choice?: string; }): Promise<{ resolved: PendingDecision; pending: Array<PendingDecision>; }>; // Answer one item, e.g. resolve(id, { choice: 'accept' }) or resolve(id, { choice: 'select', files: ['/abs/path'] }). Returns it and what is still pending.
+  };
   logs: { // This extension's own service-worker logs; not logs of other installed extensions.
     watch(options?: StreamOptions): Promise<EventStream>;
     read(options?: StreamReadOptions): Promise<StreamBatch>;
@@ -52,7 +56,7 @@ class Browser {
     finalize(opts?: { keep?: Array<{ tab: string | Tab; status: "deliverable" | "handoff"; }>; }): Promise<{ closed: Array<string>; released: Array<string>; retained: Array<string>; failed: Array<{ page: string; reason: string; }>; }>;
   };
   user: {
-    openTabs(...args: [options?: { query?: string | undefined; limit?: number | undefined; offset?: number | undefined; }]): Promise<{ scope: "unclaimed"; query: string; matching: "case-insensitive-substring"; totalVisible: number; totalInScope: number; excluded: { owned: number; unsupported: number; }; matched: number; offset: number; limit: number; hasMore: boolean; items: Array<{ tabId: number; windowId: number; active: boolean; title?: string | undefined; url?: string | undefined; groupId?: number | undefined; lastAccessed?: number | undefined; lifecycle?: "dormant" | "loading" | "ready" | undefined; availability?: "ready" | "load_required" | "host_attachment_required" | undefined; }>; nextOffset?: number | undefined; }>; // Unclaimed supported tabs in the visible scope. Query is trimmed, case-insensitive literal substring of URL OR title (no token splitting). Inspect items, matched, totalInScope, excluded and hasMore; continue with nextOffset. Each call takes a fresh snapshot.
+    openTabs(...args: [options?: { query?: string | undefined; kind?: "tab" | "extension_popup" | "extension_window" | "extension_panel" | "little_window" | "peek" | undefined; limit?: number | undefined; offset?: number | undefined; }]): Promise<{ scope: "unclaimed"; query: string; matching: "case-insensitive-substring"; totalVisible: number; totalInScope: number; excluded: { owned: number; unsupported: number; }; matched: number; offset: number; limit: number; hasMore: boolean; items: Array<{ tabId: number; windowId: number; active: boolean; title?: string | undefined; url?: string | undefined; groupId?: number | undefined; lastAccessed?: number | undefined; lifecycle?: "dormant" | "loading" | "ready" | undefined; availability?: "ready" | "load_required" | "host_attachment_required" | undefined; kind?: "tab" | "extension_popup" | "extension_window" | "extension_panel" | "little_window" | "peek" | undefined; extensionId?: string | undefined; extensionName?: string | undefined; openerTabId?: number | undefined; space?: string | undefined; }>; nextOffset?: number | undefined; }>; // Unclaimed supported tabs in the visible scope. Query is trimmed, case-insensitive literal substring of URL OR title (no token splitting). Inspect items, matched, totalInScope, excluded and hasMore; continue with nextOffset. Each call takes a fresh snapshot.
     claimTab(tab: { tabId?: number; active?: boolean; title?: string; url?: string; expectedUrl?: string; expectedTitle?: string; }): Promise<Tab>; // Claim by foreground, id, or unique url/title lookup; expected fields verify the tab's current identity.
     closeTabs(tabIds: Array<number>): Promise<CloseUserTabsResult>; // Close user tabs by Chrome id without claiming or loading their pages.
   };
@@ -143,8 +147,7 @@ interface ActionOutcome {
   matches_n?: number;
   navigated?: boolean; url?: string; title?: string; timedOut?: boolean;
   ref?: string; filled?: boolean; verified?: boolean; actual?: string;
-  checked?: boolean; changed?: boolean; selected?: string[]; files?: number;
-  openedTabs?: Array<{ tab?: string; tabId: number; url?: string; title?: string; pending?: true }>;
+  checked?: boolean; changed?: boolean; selected?: string[]; files?: number; openedTabs?: Array<{ tab?: string; tabId: number; url?: string; title?: string; pending?: true; kind?: 'extension_popup' | 'extension_window' | 'extension_panel' | 'little_window' | 'peek'; extensionId?: string; extensionName?: string }>;
   download?: { tab: string; afterSequence: number; started: Array<{ seq: number; guid?: string; url: string; suggestedFilename: string }> }; method?: 'dom';
 }
 
@@ -212,11 +215,11 @@ interface DownloadWaitResult {
 
 type EvaluateOptions = { arg?: unknown; frame?: string | number | Array<string | number> | undefined; timeoutMs?: number | undefined; };
 
-type TabDiscoveryOptions = { query?: string | undefined; limit?: number | undefined; offset?: number | undefined; };
+type TabDiscoveryOptions = { query?: string | undefined; kind?: "tab" | "extension_popup" | "extension_window" | "extension_panel" | "little_window" | "peek" | undefined; limit?: number | undefined; offset?: number | undefined; };
 
-type UserTabInfo = { tabId: number; windowId: number; active: boolean; title?: string | undefined; url?: string | undefined; groupId?: number | undefined; lastAccessed?: number | undefined; lifecycle?: "dormant" | "loading" | "ready" | undefined; availability?: "ready" | "load_required" | "host_attachment_required" | undefined; };
+type UserTabInfo = { tabId: number; windowId: number; active: boolean; title?: string | undefined; url?: string | undefined; groupId?: number | undefined; lastAccessed?: number | undefined; lifecycle?: "dormant" | "loading" | "ready" | undefined; availability?: "ready" | "load_required" | "host_attachment_required" | undefined; kind?: "tab" | "extension_popup" | "extension_window" | "extension_panel" | "little_window" | "peek" | undefined; extensionId?: string | undefined; extensionName?: string | undefined; openerTabId?: number | undefined; space?: string | undefined; };
 
-type TabDiscoveryResult = { scope: "unclaimed"; query: string; matching: "case-insensitive-substring"; totalVisible: number; totalInScope: number; excluded: { owned: number; unsupported: number; }; matched: number; offset: number; limit: number; hasMore: boolean; items: Array<{ tabId: number; windowId: number; active: boolean; title?: string | undefined; url?: string | undefined; groupId?: number | undefined; lastAccessed?: number | undefined; lifecycle?: "dormant" | "loading" | "ready" | undefined; availability?: "ready" | "load_required" | "host_attachment_required" | undefined; }>; nextOffset?: number | undefined; };
+type TabDiscoveryResult = { scope: "unclaimed"; query: string; matching: "case-insensitive-substring"; totalVisible: number; totalInScope: number; excluded: { owned: number; unsupported: number; }; matched: number; offset: number; limit: number; hasMore: boolean; items: Array<{ tabId: number; windowId: number; active: boolean; title?: string | undefined; url?: string | undefined; groupId?: number | undefined; lastAccessed?: number | undefined; lifecycle?: "dormant" | "loading" | "ready" | undefined; availability?: "ready" | "load_required" | "host_attachment_required" | undefined; kind?: "tab" | "extension_popup" | "extension_window" | "extension_panel" | "little_window" | "peek" | undefined; extensionId?: string | undefined; extensionName?: string | undefined; openerTabId?: number | undefined; space?: string | undefined; }>; nextOffset?: number | undefined; };
 
 interface PageTool { name: string; description?: string; inputSchema?: unknown }
 
@@ -224,6 +227,13 @@ interface PageToolsUpdate { status: 'ready' | 'unavailable'; frame: FrameStep[];
 
 interface EventStream { read(options?: StreamReadOptions): Promise<StreamBatch>; close(): Promise<void>;
 }
+
+type PendingDecision = {
+  id: string;
+  kind: 'js_dialog' | 'file_chooser' | 'extension_install' | 'permission' | 'http_auth' | 'certificate_error' | 'external_protocol' | 'device_chooser';
+  title: string; detail?: Record<string, unknown>; choices?: string[];
+  fields?: Record<string, { type: 'string' | 'string[]' | 'boolean'; required?: boolean; description?: string }>; tab?: string; tabId?: number; openedAt: number;
+};
 
 interface ObservedContent { metadataTruncated?: boolean; stateContinued?: boolean; stateContinues?: boolean; state?: string; dom?: DomSnapshot; warnings?: string[]; diff?: boolean; changed?: { added: number; removed: number; changed?: number } }
 
