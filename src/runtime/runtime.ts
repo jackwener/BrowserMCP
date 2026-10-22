@@ -262,6 +262,15 @@ export class Runtime extends EventEmitter<RuntimeEvents> implements PageProvider
     };
     return Object.keys(summary).length ? summary : undefined;
   }
+  /** Open browser decisions for this session, compact: answer with browser.pending.resolve(id, answer). */
+  pendingFor(sessionId: string): Array<{ id: string; kind: string; title: string; tabId?: number; choices?: string[]; fields?: Record<string, string> }> | undefined {
+    if (!this.browserBackend?.pendingFor || !this.browserBackend.available) return undefined;
+    let items;
+    try { items = this.browserBackend.pendingFor(`mcp:${sessionId}`); } catch { return undefined; }
+    if (!items.length) return undefined;
+    return items.slice(0, 8).map(({ id, kind, title, tabId, choices, fields }) => ({ id, kind, title, ...(tabId !== undefined && { tabId }), ...(choices?.length && { choices }),
+      ...(fields && Object.keys(fields).length && { fields: Object.fromEntries(Object.entries(fields).map(([name, field]) => [name, `${field.type}${field.required ? '' : '?'}`])) }) }));
+  }
   /** Tool errors and fallbacks recorded since change `from`, in call order. Repeats of one error collapse into a count. */
   frictionSince(sessionId: string, from: number): ToolFriction | undefined {
     const state = this.sessions.get(sessionId);
