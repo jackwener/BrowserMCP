@@ -1,0 +1,251 @@
+import { EventEmitter } from 'node:events';
+import { describe, expect, it, vi } from 'vitest';
+import type { Session, WebContents } from 'electron';
+import { ElectronBackend } from '../src/electron/backend.js';
+import type { HostMethod } from '../src/electron/chrome.js';
+import type { PageScope } from '../src/electron/registry.js';
+
+const home: PageScope = { workspaceId: 'kaze', profileId: 'home' };
+const work: PageScope = { workspaceId: 'kaze', profileId: 'work' };
+const sessions = { home: { cookies: {} } as unknown as Session, work: { cookies: {} } as unknown as Session };
+
+function contents(profile: Session, url: string) {
+  const debuggerApi = Object.assign(new EventEmitter(), {
+    attached: false,
+    attach() { this.attached = true; },
+    detach() { this.attached = false; },
+    isAttached() { return this.attached; },
+    sendCommand: vi.fn(async (method: string) => method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'root' } } } : {}),
+  });
+  return Object.assign(new EventEmitter(), { id: Math.random(), isDestroyed: () => false, getURL: () => url, getTitle: () => url, loadURL: async () => {}, isLoadingMainFrame: () => false, session: profile, debugger: debuggerApi }) as unknown as WebContents & { debugger: typeof debuggerApi };
+}
+function fixture(methods?: Record<string, HostMethod>) {
+  const backend = new ElectronBackend({
+    profile: scope => sessions[scope.profileId as 'home' | 'work'],
+    createPage: async () => { throw new Error('not used'); },
+    pageModuleSource: '',
+    methods,
+  });
+  const page = (scope: PageScope, url: string, meta: Record<string, unknown> = {}) => {
+    const wc = contents(sessions[scope.profileId as 'home' | 'work'], url);
+    return { id: backend.register({ scope, url, title: url, contents: wc, close: async () => {}, ...meta }), wc };
+  };
+  const run = (session: string, action: string, params: Record<string, unknown> = {}) => backend.command(action as never, { session, ...params });
+  return { backend, page, run };
+}
+
+describe('browser targets beyond tabs', () => {
+  it('lists extension surfaces with their extension and opener, and filters by kind', async () => {
+    const { backend, page, run } = fixture();
+    const site = page(home, 'https://vault.example/');
+    page(home, 'chrome-extension://bw/popup.html', { kind: 'extension_popup', extensionId: 'bw', extensionName: 'Bitwarden', opener: site.id });
+    backend.bindSession('mcp:s', home);
+    const all = (await run('mcp:s', 'user-tabs')).data as { items: Array<Record<string, unknown>> };
+    expect(all.items).toHaveLength(2);
+    const popups = (await run('mcp:s', 'user-tabs', { kind: 'extension_popup' })).data as { items: Array<Record<string, unknown>> };
+    expect(popups.items).toEqual([expect.objectContaining({ kind: 'extension_popup', extensionId: 'bw', extensionName: 'Bitwarden', openerTabId: 1, url: 'chrome-extension://bw/popup.html' })]);
+    expect(all.items.find(item => item.url === 'https://vault.example/')).not.toHaveProperty('kind');
+    expect(((await run('mcp:s', 'user-tabs', { query: 'bitwarden' })).data as { items: unknown[] }).items).toHaveLength(1);
+    expect(backend.registry.list(home).find(p => p.kind === 'extension_popup')).toMatchObject({ extensionName: 'Bitwarden', opener: site.id });
+  });
+
+  it('rejects target metadata the host cannot mean', () => {
+    const { page } = fixture();
+    const other = page(work, 'https://w.example/');
+    expect(() => page(home, 'chrome-extension://x/p.html', { kind: 'extension_popup' })).toThrow(expect.objectContaining({ code: 'host_contract_violation' }));
+    expect(() => page(home, 'https://a/', { kind: 'sidebar' })).toThrow(expect.objectContaining({ code: 'host_contract_violation' }));
+    expect(() => page(home, 'https://a/', { opener: other.id })).toThrow(expect.objectContaining({ code: 'host_contract_violation' }));
+  });
+
+  it('claims targets an action opened and reports them in openedTabs', async () => {
+    const { backend, page, run } = fixture();
+    const site = page(home, 'https://login.example/');
+    backend.bindSession('mcp:s', home);
+    await backend.registry.acquire('mcp:s', site.id);
+    let popup = '';
+    (backend as unknown as { drivers: Map<string, unknown> }).drivers.set(site.id, {
+      act: async () => {
+        popup = page(home, 'chrome-extension://op/inline.html', { kind: 'extension_window', extensionId: 'op', extensionName: '1Password', opener: site.id }).id;
+        page(home, 'https://unrelated.example/');
+        return { ok: true, kind: 'click' };
+      },
+      dispose() {},
+    });
+    const result = (await run('mcp:s', 'act', { page: site.id, act: { kind: 'click', target: { ref: 'e1' } } })).data as { openedTabs: unknown[] };
+    expect(result.openedTabs).toEqual([{ page: popup, tabId: 2, url: 'chrome-extension://op/inline.html', title: 'chrome-extension://op/inline.html', kind: 'extension_window', extensionId: 'op', extensionName: '1Password' }]);
+    expect(backend.registry.owned('mcp:s').map(p => p.id)).toEqual([site.id, popup]);
+  });
+});
+
+describe('host browser methods through browser.chrome', () => {
+  it('passes the session scope, checks arity, and lists host methods with the built-ins', async () => {
+    const getAll = vi.fn(async (scope: PageScope) => [{ id: 'bw', name: 'Bitwarden', enabled: true, scope: scope.profileId }]);
+    const { backend, run } = fixture({ 'management.getAll': { args: [], description: 'Installed extensions in this profile.', call: getAll } });
+    backend.bindSession('mcp:s', work);
+    expect((await run('mcp:s', 'chrome-call', { chromeMethod: 'management.getAll', chromeArgs: [] })).data).toEqual([{ id: 'bw', name: 'Bitwarden', enabled: true, scope: 'work' }]);
+    expect(getAll).toHaveBeenCalledWith(work, [], expect.objectContaining({ sessionId: 's' }));
+    await expect(run('mcp:s', 'chrome-call', { chromeMethod: 'management.getAll', chromeArgs: [1] })).rejects.toMatchObject({ code: 'invalid_args' });
+    const all = (await run('mcp:s', 'chrome-describe', { chromeMethod: '*' })).data as { members: Array<{ member: string }> };
+    expect(all.members.map(m => m.member)).toEqual(expect.arrayContaining(['management.getAll', 'tabs.query', 'cookies.get']));
+    expect((await run('mcp:s', 'chrome-describe', { chromeMethod: 'management.getAll' })).data).toMatchObject({ available: true, args: [] });
+    await expect(run('mcp:s', 'chrome-call', { chromeMethod: 'management.uninstall', chromeArgs: ['bw'] })).rejects.toMatchObject({ code: 'capability_unavailable', hint: expect.stringContaining('management.getAll') });
+  });
+
+  it('turns { page } into a claimed target the model can use', async () => {
+    let opened = '';
+    const { backend, page, run } = fixture({
+      'action.openPopup': { args: ['extensionId', 'options?'], description: 'Open an extension popup.', call: (scope, [id]) => {
+        opened = page(scope, `chrome-extension://${id}/popup.html`, { kind: 'extension_popup', extensionId: id, extensionName: 'Bitwarden' }).id;
+        return { page: opened, kind: 'popup' };
+      } },
+    });
+    backend.bindSession('mcp:s', home);
+    const result = (await run('mcp:s', 'chrome-call', { chromeMethod: 'action.openPopup', chromeArgs: ['bw'] })).data;
+    expect(result).toEqual({ tab: opened, tabId: 1, url: 'chrome-extension://bw/popup.html', title: 'chrome-extension://bw/popup.html', kind: 'extension_popup', extensionId: 'bw', extensionName: 'Bitwarden' });
+    expect(backend.registry.owned('mcp:s').map(p => p.id)).toEqual([opened]);
+  });
+
+  it('lets a host method move the session to another profile', async () => {
+    const { backend, page, run } = fixture({
+      'kaze.spaces.switch': { args: ['spaceId'], description: 'Switch space.', call: (_scope, _args, ctx) => ctx.setScope(work) },
+    });
+    const x = page(home, 'https://x.com/');
+    backend.bindSession('mcp:s', home);
+    await backend.registry.acquire('mcp:s', x.id);
+    expect((await run('mcp:s', 'chrome-call', { chromeMethod: 'kaze.spaces.switch', chromeArgs: ['s2'] })).data).toEqual({ changed: true, released: [x.id] });
+    expect(backend.registry.scope('mcp:s')).toEqual(work);
+  });
+
+  it('refuses host methods that would shadow built-ins or are malformed', () => {
+    expect(() => fixture({ 'tabs.query': { args: [], description: '', call: () => [] } })).toThrow(expect.objectContaining({ code: 'host_contract_violation' }));
+    expect(() => fixture({ install: { args: [], description: '', call: () => [] } })).toThrow(expect.objectContaining({ code: 'host_contract_violation' }));
+  });
+
+  it('wraps host failures as chrome_api_error', async () => {
+    const { backend, run } = fixture({ 'downloads.search': { args: ['query?'], description: 'Search downloads.', call: () => { throw new Error('boom'); } } });
+    backend.bindSession('mcp:s', home);
+    await expect(run('mcp:s', 'chrome-call', { chromeMethod: 'downloads.search', chromeArgs: [] })).rejects.toMatchObject({ code: 'chrome_api_error', message: expect.stringContaining('boom') });
+  });
+});
+
+describe('pending browser decisions', () => {
+  it('validates answers, calls the host, and drops the item once applied', async () => {
+    const { backend, run } = fixture();
+    backend.bindSession('mcp:s', home);
+    backend.bindSession('mcp:other', work);
+    const resolve = vi.fn(async () => {});
+    const id = backend.addPending(home, { kind: 'extension_install', title: 'Install "Bitwarden"', detail: { extensionId: 'bw', permissions: ['storage'] }, choices: ['accept', 'cancel'] }, resolve);
+    expect((await run('mcp:s', 'pending-list')).data).toEqual([expect.objectContaining({ id, kind: 'extension_install', choices: ['accept', 'cancel'] })]);
+    expect((await run('mcp:other', 'pending-list')).data).toEqual([]);
+    await expect(run('mcp:s', 'pending-resolve', { pendingId: id, answer: { choice: 'yes' } })).rejects.toMatchObject({ code: 'invalid_args' });
+    await expect(run('mcp:s', 'pending-resolve', { pendingId: id, answer: { choice: 'accept', extra: 1 } })).rejects.toMatchObject({ code: 'invalid_args' });
+    expect(resolve).not.toHaveBeenCalled();
+    const done = (await run('mcp:s', 'pending-resolve', { pendingId: id, answer: { choice: 'accept' } })).data as { resolved: { id: string }; pending: unknown[] };
+    expect(resolve).toHaveBeenCalledWith({ choice: 'accept' });
+    expect(done).toMatchObject({ resolved: { id }, pending: [] });
+    await expect(run('mcp:s', 'pending-resolve', { pendingId: id, answer: { choice: 'accept' } })).rejects.toMatchObject({ code: 'pending_not_found' });
+  });
+
+  it('checks required fields and keeps the item when the host fails', async () => {
+    const { backend, run } = fixture();
+    backend.bindSession('mcp:s', home);
+    let fail = true;
+    const id = backend.addPending(home, { kind: 'http_auth', title: 'Sign in to proxy.example', choices: ['submit', 'cancel'], fields: { username: { type: 'string', required: true }, password: { type: 'string', required: true } } }, async () => { if (fail) throw new Error('gone'); });
+    await expect(run('mcp:s', 'pending-resolve', { pendingId: id, answer: { choice: 'submit', username: 'a' } })).rejects.toMatchObject({ code: 'invalid_args', message: expect.stringContaining('password') });
+    await expect(run('mcp:s', 'pending-resolve', { pendingId: id, answer: { choice: 'submit', username: 'a', password: 'b' } })).rejects.toMatchObject({ code: 'pending_resolve_failed' });
+    expect(backend.pendingFor('mcp:s')).toHaveLength(1);
+    fail = false;
+    await run('mcp:s', 'pending-resolve', { pendingId: id, answer: { choice: 'submit', username: 'a', password: 'b' } });
+    expect(backend.pendingFor('mcp:s')).toEqual([]);
+  });
+
+  it('hides page items from sessions that cannot use the page and drops them with the page', async () => {
+    const { backend, page } = fixture();
+    const x = page(home, 'https://x.com/');
+    backend.bindSession('mcp:a', home);
+    backend.bindSession('mcp:b', home);
+    await backend.registry.acquire('mcp:a', x.id);
+    const id = backend.addPending(home, { kind: 'permission', title: 'x.com wants notifications', choices: ['allow', 'deny'], page: x.id }, () => {});
+    expect(backend.pendingFor('mcp:a')).toEqual([expect.objectContaining({ id, tab: x.id, tabId: 1 })]);
+    expect(backend.pendingFor('mcp:b')).toEqual([]);
+    expect(backend.removePending('nope')).toBe(false);
+    backend.unregister(x.id);
+    expect(backend.pendingFor('mcp:a')).toEqual([]);
+  });
+
+  it('rejects malformed host items', () => {
+    const { backend } = fixture();
+    expect(() => backend.addPending(home, { kind: 'popup' as never, title: 't', choices: ['ok'] }, () => {})).toThrow(expect.objectContaining({ code: 'host_contract_violation' }));
+    expect(() => backend.addPending(home, { kind: 'permission', title: 't' }, () => {})).toThrow(expect.objectContaining({ code: 'host_contract_violation' }));
+    expect(() => backend.addPending(home, { kind: 'permission', title: 't', choices: ['ok'], page: 'missing' }, () => {})).toThrow(expect.objectContaining({ code: 'host_contract_violation' }));
+  });
+
+  it('turns page dialogs and suppressed file choosers into pending items answered through the debugger', async () => {
+    const { backend, page, run } = fixture();
+    const x = page(home, 'https://upload.example/');
+    backend.bindSession('mcp:s', home);
+    await backend.registry.acquire('mcp:s', x.id);
+    await run('mcp:s', 'dialog', { page: x.id, dialogOp: 'get' });
+    const native = x.wc.debugger;
+    expect(native.sendCommand).toHaveBeenCalledWith('Page.setInterceptFileChooserDialog', { enabled: true }, undefined);
+
+    native.emit('message', {}, 'Page.fileChooserOpened', { frameId: 'root', mode: 'selectSingle', backendNodeId: 42 }, '');
+    const [chooser] = backend.pendingFor('mcp:s');
+    expect(chooser).toMatchObject({ kind: 'file_chooser', tab: x.id, choices: ['select', 'cancel'], fields: { files: { type: 'string[]' } } });
+    await expect(run('mcp:s', 'pending-resolve', { pendingId: chooser.id, answer: { choice: 'select', files: ['relative.txt'] } })).rejects.toMatchObject({ code: 'invalid_args' });
+    await expect(run('mcp:s', 'pending-resolve', { pendingId: chooser.id, answer: { choice: 'select', files: ['/a', '/b'] } })).rejects.toMatchObject({ code: 'invalid_args' });
+    await run('mcp:s', 'pending-resolve', { pendingId: chooser.id, answer: { choice: 'select', files: ['/tmp/report.pdf'] } });
+    expect(native.sendCommand).toHaveBeenCalledWith('DOM.setFileInputFiles', { files: ['/tmp/report.pdf'], backendNodeId: 42 }, undefined);
+
+    native.emit('message', {}, 'Page.javascriptDialogOpening', { type: 'prompt', message: 'Name?', defaultPrompt: 'me', url: 'https://upload.example/' }, '');
+    const [dialog] = backend.pendingFor('mcp:s');
+    expect(dialog).toMatchObject({ kind: 'js_dialog', choices: ['accept', 'dismiss'], fields: { text: { type: 'string' } }, detail: { message: 'Name?', defaultPrompt: 'me' } });
+    await run('mcp:s', 'pending-resolve', { pendingId: dialog.id, answer: { choice: 'accept', text: 'Ada' } });
+    expect(native.sendCommand).toHaveBeenCalledWith('Page.handleJavaScriptDialog', { accept: true, promptText: 'Ada' }, undefined);
+    native.emit('message', {}, 'Page.javascriptDialogOpening', { type: 'alert', message: 'Hi' }, '');
+    expect(backend.pendingFor('mcp:s')).toHaveLength(1);
+    native.emit('message', {}, 'Page.javascriptDialogClosed', { result: true }, '');
+    expect(backend.pendingFor('mcp:s')).toEqual([]);
+
+    native.emit('message', {}, 'Page.fileChooserOpened', { mode: 'selectMultiple', backendNodeId: 7 }, '');
+    expect(backend.pendingFor('mcp:s')).toHaveLength(1);
+    backend.registry.release('mcp:s', x.id);
+    expect(backend.pendingFor('mcp:s')).toEqual([]);
+  });
+});
+
+describe('embedded js session', () => {
+  it('shows open decisions in every js result and answers them from js', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const path = await import('node:path');
+    const { Client, InMemoryTransport } = await import('@modelcontextprotocol/client');
+    const { createEmbeddedBrowser } = await import('../src/embedded/index.js');
+    const dir = mkdtempSync(path.join(tmpdir(), 'embedded-pending-'));
+    const embedded = await createEmbeddedBrowser({ dataDir: dir, sources: [], execution: 'trusted-node', browser: {
+      profile: scope => sessions[scope.profileId as 'home' | 'work'], createPage: async () => { throw new Error('not used'); }, pageModuleSource: '',
+      methods: { 'management.getAll': { args: [], description: 'Installed extensions.', call: () => [{ id: 'bw', name: 'Bitwarden' }] } },
+    } });
+    try {
+      const session = embedded.createSession(home);
+      const [clientT, serverT] = InMemoryTransport.createLinkedPair();
+      await session.server.connect(serverT);
+      const client = new Client({ name: 'test', version: '0' });
+      await client.connect(clientT);
+      const js = async (code: string) => JSON.parse(((await client.callTool({ name: 'js', arguments: { code } })).content as Array<{ text: string }>)[0].text);
+      const answers: unknown[] = [];
+      const id = embedded.addPending(home, { kind: 'permission', title: 'meet.example wants the camera', detail: { origin: 'https://meet.example' }, choices: ['allow', 'deny'] }, answer => { answers.push(answer); });
+      const first = await js('await browser.chrome.call("management.getAll", [])');
+      expect(first).toMatchObject({ ok: true, value: [{ id: 'bw', name: 'Bitwarden' }], pending: [{ id, kind: 'permission', title: 'meet.example wants the camera', choices: ['allow', 'deny'] }] });
+      const done = await js(`await browser.pending.resolve(${JSON.stringify(id)}, { choice: 'allow' })`);
+      expect(done).toMatchObject({ ok: true, value: { resolved: { id }, pending: [] } });
+      expect(done).not.toHaveProperty('pending');
+      expect(answers).toEqual([{ choice: 'allow' }]);
+      expect(embedded.getPending(home)).toEqual([]);
+      await session.close();
+    } finally {
+      await embedded.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
