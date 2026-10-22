@@ -55,8 +55,14 @@ export function pageArgument(value: unknown): string {
   return `JSON.parse(${JSON.stringify(JSON.stringify(value))})`;
 }
 
+/** What kind of browser surface a target is. A chrome-extension:// page in an ordinary tab is a `tab` with extensionId. */
+export const TARGET_KINDS = ['tab', 'extension_popup', 'extension_window', 'extension_panel', 'little_window', 'peek'] as const;
+export type TargetKind = typeof TARGET_KINDS[number];
+
 export const discoveryOptions = z.strictObject({
   query: z.string().optional(),
+  /** Only targets of this kind, e.g. extension_popup. */
+  kind: z.enum(TARGET_KINDS).optional(),
   limit: z.number().int().min(1).max(10000).optional(),
   offset: z.number().int().nonnegative().optional(),
 });
@@ -67,6 +73,14 @@ export const userTabInfo = z.strictObject({
   lastAccessed: z.number().finite().optional(),
   lifecycle: z.enum(['dormant', 'loading', 'ready']).optional(),
   availability: z.enum(['ready', 'load_required', 'host_attachment_required']).optional(),
+  /** Absent means an ordinary tab. */
+  kind: z.enum(TARGET_KINDS).optional(),
+  extensionId: z.string().optional(),
+  extensionName: z.string().optional(),
+  /** The tab whose page opened this one. */
+  openerTabId: z.number().int().positive().optional(),
+  /** Host label of where the user sees this tab (space/profile) when a session spans several. */
+  space: z.string().optional(),
 });
 export type UserTabInfo = z.infer<typeof userTabInfo>;
 export const discoveryResult = z.strictObject({
@@ -95,7 +109,7 @@ export function discoverTabs(inventory: TabInventoryEntry[], input: TabDiscovery
     if (entry.owned) { excluded.owned++; return false; }
     return true;
   }).map(entry => entry.tab);
-  const matches = scope.filter(tab => !query || [tab.url, tab.title].some(value => value?.toLowerCase().includes(query)))
+  const matches = scope.filter(tab => (!options.kind || (tab.kind ?? 'tab') === options.kind) && (!query || [tab.url, tab.title, tab.extensionName, tab.space].some(value => value?.toLowerCase().includes(query))))
     .sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0) || a.tabId - b.tabId);
   const items = matches.slice(offset, offset + limit), hasMore = offset + items.length < matches.length;
   return { scope: 'unclaimed', query, matching: 'case-insensitive-substring', totalVisible: inventory.length, totalInScope: scope.length, excluded, matched: matches.length, offset, limit, hasMore, ...(hasMore ? { nextOffset: offset + items.length } : {}), items };
