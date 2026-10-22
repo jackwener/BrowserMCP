@@ -21,6 +21,8 @@ export type Action =
   | 'session-name' | 'session-finalize' | 'user-tabs' | 'claim' | 'close-user-tabs' | 'mark'
   // native JavaScript dialogs (alert/confirm/prompt/beforeunload) block the page; the agent sees and answers them explicitly
   | 'dialog'
+  // whatever the browser is waiting on a decision for (dialogs, file choosers, installs, permissions, logins, certificates); embedded browser only
+  | 'pending-list' | 'pending-resolve'
   // reload/back/forward driven by the browser (evaluating location.reload() never returns: the context dies mid-call)
   | 'history'
   // console messages and uncaught exceptions of the tab, captured while attached (the plugin's tab.dev.logs)
@@ -53,6 +55,11 @@ export interface Command {
   url?: string;
   op?: 'list' | 'new' | 'close' | 'release';
   dialogOp?: 'get' | 'accept' | 'dismiss';
+  /** pending-resolve */
+  pendingId?: string;
+  answer?: Record<string, unknown>;
+  /** user-tabs: only targets of this kind */
+  kind?: import('./shared/api-contract.js').TargetKind;
   historyOp?: 'reload' | 'back' | 'forward';
   /** console read: cursor paging */
   afterSequence?: number;
@@ -162,7 +169,7 @@ export interface ActResult {
   selected?: string[];
   files?: number;
   /** Child tabs from this source tab while the action ran; each is claimed into the same session. */
-  openedTabs?: Array<{ page?: string; tabId: number; url?: string; title?: string; pending?: true }>;
+  openedTabs?: Array<{ page?: string; tabId: number; url?: string; title?: string; pending?: true; kind?: import('./shared/api-contract.js').TargetKind; extensionId?: string; extensionName?: string }>;
   /** Page.downloadWillBegin events observed while this action ran; completion is checked separately. */
   download?: { afterSequence: number; started: Array<{ seq: number; guid?: string; url: string; suggestedFilename: string }> };
 }
@@ -216,7 +223,7 @@ export type BrowserEvent =
 export type HostToExt = { type: 'command'; command: Command } | { type: 'ready'; version: string };
 /** Advisory contract revision; individual capabilities and command results decide what works. */
 export const PROTOCOL_REVISION = 5;
-export type BrowserFeature = 'chrome-api' | 'streams' | 'extension-logs' | 'page-evaluate' | 'frame-evaluate' | 'cdp' | 'network' | 'frames' | 'dialogs' | 'console' | 'downloads' | 'viewport' | 'visibility' | 'webmcp';
+export type BrowserFeature = 'pending' | 'chrome-api' | 'streams' | 'extension-logs' | 'page-evaluate' | 'frame-evaluate' | 'cdp' | 'network' | 'frames' | 'dialogs' | 'console' | 'downloads' | 'viewport' | 'visibility' | 'webmcp';
 export type ExtToHost =
   | { type: 'hello'; browserId: string; extensionVersion: string; protocolRevision?: number; features?: BrowserFeature[] }
   | { type: 'result'; result: Result }
