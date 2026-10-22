@@ -131,7 +131,7 @@ class ExtensionPage implements ExtensionRuntimePage {
     try { return JSON.parse(text); } catch { throw new ActError('fetch_error', `Expected JSON from ${targetUrl}${result.contentType ? ` (${result.contentType})` : ''}`, text.slice(0, 200)); }
   }
   async getCookies(opts: { domain?: string; url?: string } = {}): Promise<unknown[]> {
-    const r = await this.bridge.send('cookies', { ...this.sessionOpts(), ...opts });
+    const r = await this.bridge.send('cookies', { ...this.cmdOpts(), ...opts });
     return Array.isArray(r.data) ? r.data : [];
   }
   async closeWindow(): Promise<void> {
