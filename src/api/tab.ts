@@ -51,7 +51,8 @@ export interface ActionOutcome {
   /** For fill/type, true only when the settled value matches the requested result. */
   filled?: boolean; verified?: boolean; actual?: string;
   checked?: boolean; changed?: boolean; selected?: string[]; files?: number;
-  openedTabs?: Array<{ tab?: string; tabId: number; url?: string; title?: string; pending?: true }>;
+  /** Tabs, extension popups and windows this action opened; each is already in this session (browser.tabs.get(entry)). */
+  openedTabs?: Array<{ tab?: string; tabId: number; url?: string; title?: string; pending?: true; kind?: 'extension_popup' | 'extension_window' | 'extension_panel' | 'little_window' | 'peek'; extensionId?: string; extensionName?: string }>;
   download?: { tab: string; afterSequence: number; started: Array<{ seq: number; guid?: string; url: string; suggestedFilename: string }> };
   /** Present when the action used DOM activation or a native control setter. */
   method?: 'dom';
@@ -166,7 +167,9 @@ export class Tab {
    * no text (`empty`) or only a loading placeholder (`placeholder`) after the bounded wait.
    */
   async goto(url: string, opts: { waitUntil?: 'load' | 'none'; settleMs?: number; ready?: Expectation; timeoutMs?: number } = {}): Promise<{ url: string | null; title: string | null; content?: 'empty' | 'placeholder' }> {
-    if (!/^(https?:\/\/|data:text\/html)/i.test(url)) throw new ActionError('invalid_url', 'Only http(s) (or data:text/html) URLs can be opened', 'Pass an absolute http:// or https:// URL');
+    // The embedded browser owns its extensions: an extension page (options, popup) can move within its own pages.
+    const extensionPage = this.ctx.rt.backend() === 'electron' && /^chrome-extension:\/\/[a-p]{32}\//.test(url);
+    if (!extensionPage && !/^(https?:\/\/|data:text\/html)/i.test(url)) throw new ActionError('invalid_url', 'Only http(s) (or data:text/html) URLs can be opened', 'Pass an absolute http:// or https:// URL');
     if (opts.ready) checkExpect(opts.ready);
     if (opts.timeoutMs !== undefined && (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs < 0)) throw new ActionError('invalid_args', 'timeoutMs must be a finite non-negative number.');
     return this.use(async (page) => {
@@ -464,7 +467,7 @@ export class Tab {
           ...(r.checked !== undefined ? { checked: r.checked, changed: r.changed } : {}),
           ...(r.selected !== undefined ? { selected: r.selected } : {}),
           ...(r.files !== undefined ? { files: r.files } : {}),
-          ...(r.openedTabs?.length ? { openedTabs: r.openedTabs.map(({ page, tabId, url, title, pending }) => ({ ...(page && { tab: page }), tabId, url, title, ...(pending && { pending }) })) } : {}),
+          ...(r.openedTabs?.length ? { openedTabs: r.openedTabs.map(({ page, tabId, url, title, pending, kind, extensionId, extensionName }) => ({ ...(page && { tab: page }), tabId, url, title, ...(pending && { pending }), ...(kind && kind !== 'tab' && { kind }), ...(extensionId && { extensionId }), ...(extensionName && { extensionName }) })) } : {}),
           ...(r.download ? { download: { ...r.download, tab: this.id } } : {}),
           ...(['click', 'fill', 'select'].includes(action) && r.method === 'dom' ? { method: 'dom' as const } : {}),
         };
