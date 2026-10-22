@@ -14,6 +14,16 @@ import { BROWSER_CAPABILITIES } from '../docs/surface.js';
 import { Tab } from './tab.js';
 import type { SessionContext } from './context.js';
 
+/** Something the browser waits on: answer.choice must be one of choices; other answer keys are the listed fields. */
+type PendingDecision = {
+  id: string;
+  kind: 'js_dialog' | 'file_chooser' | 'extension_install' | 'permission' | 'http_auth' | 'certificate_error' | 'external_protocol' | 'device_chooser';
+  title: string; detail?: Record<string, unknown>; choices?: string[];
+  fields?: Record<string, { type: 'string' | 'string[]' | 'boolean'; required?: boolean; description?: string }>;
+  /** The tab it belongs to. */
+  tab?: string; tabId?: number; openedAt: number;
+};
+
 export class Browser {
   constructor(readonly id: string, readonly type: 'extension' | 'electron', private readonly ctx: SessionContext) {}
   toJSON(): { type: 'Browser'; id: string; backend: string } { return { type: 'Browser', id: this.id, backend: this.type }; }
@@ -28,6 +38,20 @@ export class Browser {
     call: async (method: string, args: unknown[] = []): Promise<unknown> => browserCommand(this.ctx, 'chrome-api', 'chrome-call', { chromeMethod: method, chromeArgs: args }),
     describe: async (member: string): Promise<unknown> => browserCommand(this.ctx, 'chrome-api', 'chrome-describe', { chromeMethod: member }),
     watch: async (event: string, options?: StreamOptions) => watch(this.ctx, 'chrome', event, options),
+  };
+
+  /**
+   * What the browser is waiting on a decision for: a JavaScript dialog, a file chooser, an extension install,
+   * a site permission, an HTTP login, a certificate error, an external app. Each item lists its choices and
+   * answer fields; a js result carries `pending` while any are open.
+   */
+  readonly pending = {
+    list: async (): Promise<PendingDecision[]> => browserCommand(this.ctx, 'pending', 'pending-list') as Promise<PendingDecision[]>,
+    /** Answer one item, e.g. resolve(id, { choice: 'accept' }) or resolve(id, { choice: 'select', files: ['/abs/path'] }). Returns it and what is still pending. */
+    resolve: async (id: string, answer: { choice?: string; [field: string]: unknown }): Promise<{ resolved: PendingDecision; pending: PendingDecision[] }> => {
+      if (typeof id !== 'string' || !id) throw new ActionError('invalid_args', 'Pass the pending item id from browser.pending.list().');
+      return browserCommand(this.ctx, 'pending', 'pending-resolve', { pendingId: id, answer }) as Promise<{ resolved: PendingDecision; pending: PendingDecision[] }>;
+    },
   };
 
   /** This extension's own service-worker logs; not logs of other installed extensions. */
