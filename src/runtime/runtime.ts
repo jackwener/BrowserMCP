@@ -300,9 +300,9 @@ export class Runtime extends EventEmitter<RuntimeEvents> implements PageProvider
    */
   async sessionSecrets(sessionId: string): Promise<Set<string>> {
     const state = this.sessions.get(sessionId);
-    if (!state) return new Set(this.knownSecrets.keys());
+    if (!state) return new Set([...this.knownSecrets.keys(), ...this.observedSecrets]);
     await Promise.all([...state.pages.values()].map((p) => this.scanSecrets(sessionId, p, 800)));
-    return this.knownSecrets.size ? new Set([...state.secrets, ...this.knownSecrets.keys()]) : state.secrets;
+    return this.knownSecrets.size || this.observedSecrets.size ? new Set([...state.secrets, ...this.knownSecrets.keys(), ...this.observedSecrets]) : state.secrets;
   }
   /**
    * Remember the secret field values on one page. Tab operations call this before they run: a submit, navigation or
@@ -316,9 +316,22 @@ export class Runtime extends EventEmitter<RuntimeEvents> implements PageProvider
   }
   /** Every secret any session has seen plus the host's: for host outputs that do not pass through a tool result. */
   allSecrets(): Set<string> {
-    const out = new Set(this.knownSecrets.keys());
+    const out = new Set([...this.knownSecrets.keys(), ...this.observedSecrets]);
     for (const state of this.sessions.values()) for (const v of state.secrets) out.add(v);
     return out;
+  }
+  /** Secret values the browser saw outside any session (the user submitted a form): newest kept, at most 512. */
+  private observedSecrets = new Set<string>();
+  /**
+   * Record secret field values the browser itself observed, e.g. a password the user typed and submitted in a tab no
+   * agent touched. They are redacted from every session's output for the life of this process.
+   */
+  noteSecrets(values: Iterable<string>): void {
+    for (const v of values) {
+      if (typeof v !== 'string' || v.length < 4) continue;
+      this.observedSecrets.delete(v); this.observedSecrets.add(v);
+      if (this.observedSecrets.size > 512) this.observedSecrets.delete(this.observedSecrets.values().next().value as string);
+    }
   }
   /** Secrets the host already knows (stored credentials): redacted everywhere, including frames the page scan cannot read. */
   private knownSecrets = new Map<string, number>();

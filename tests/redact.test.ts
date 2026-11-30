@@ -70,3 +70,12 @@ it('leaves markers from an earlier pass intact when text is filtered twice', () 
   expect(redactText(once, ['secret'])).toBe(`pw=${REDACTED}`);
   expect(redactText(`${once} and secret`, ['secret', 'redacted'])).toBe(`pw=${REDACTED} and ${REDACTED}`);
 });
+
+it('redacts values the browser observed outside any session', async () => {
+  const { Runtime } = await import('../src/runtime/runtime.js');
+  const rt = new Runtime();
+  rt.noteSecrets(['Usr 4471&pw', 'ab']);
+  rt.session('s');
+  expect([...await rt.sessionSecrets('s')]).toEqual(['Usr 4471&pw']);
+  expect([...rt.allSecrets()]).toEqual(['Usr 4471&pw']);
+});

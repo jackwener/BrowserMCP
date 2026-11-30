@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- feat: `Runtime.noteSecrets(values)` records secret values the browser observed outside any session (a form the user submitted); they are redacted everywhere for the life of the process
 - fix: redacting already-redacted text leaves its markers intact (output filtered twice on the way out)
 - feat: backends with the `secrets` feature scan every frame of a page for secret field values, cross-origin iframes included; others keep the top-document scan
 - feat: `Runtime.addSecrets(values)` lets a host redact secrets it already knows (stored credentials) from every tool result, including values in frames the page scan cannot read
