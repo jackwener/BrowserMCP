@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.44 — 2026-12-01
+
+- fix: reject mislabeled fields and redact secret values from tool results
+- feat: point Playwright-style js calls to the matching Tab method
+
 ## Unreleased
 
 - fix: a label locator no longer fills a field the page mislabels: a field with several differently worded labels, or a password label on a non-password field next to a password field, fails with `selector_ambiguous` listing the form's fields; label targets prefer the exact whole label; fill/type outcomes report the `field` typed into
