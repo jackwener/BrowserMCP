@@ -300,10 +300,23 @@ export class Runtime extends EventEmitter<RuntimeEvents> implements PageProvider
    */
   async sessionSecrets(sessionId: string): Promise<Set<string>> {
     const state = this.sessions.get(sessionId);
-    if (!state) return new Set();
+    if (!state) return new Set(this.knownSecrets.keys());
     const found = await Promise.all([...state.pages.values()].map((p) => (p.pageCall('secretValues', undefined, 800) as Promise<string[]>).catch(() => [] as string[])));
     for (const values of found) for (const v of Array.isArray(values) ? values : []) if (typeof v === 'string' && v.length >= 4 && state.secrets.size < 256) state.secrets.add(v);
-    return state.secrets;
+    return this.knownSecrets.size ? new Set([...state.secrets, ...this.knownSecrets.keys()]) : state.secrets;
+  }
+  /** Secrets the host already knows (stored credentials): redacted everywhere, including frames the page scan cannot read. */
+  private knownSecrets = new Map<string, number>();
+  /** Redact these values from every session's tool results until the returned function is called. Values under 4 characters are ignored. */
+  addSecrets(values: Iterable<string>): () => void {
+    const added = [...new Set(values)].filter((v) => typeof v === 'string' && v.length >= 4);
+    for (const v of added) this.knownSecrets.set(v, (this.knownSecrets.get(v) ?? 0) + 1);
+    let removed = false;
+    return () => {
+      if (removed) return;
+      removed = true;
+      for (const v of added) { const n = (this.knownSecrets.get(v) ?? 1) - 1; if (n > 0) this.knownSecrets.set(v, n); else this.knownSecrets.delete(v); }
+    };
   }
   forgetPage(sessionId: string, pageId: string): void {
     const state = this.sessions.get(sessionId);

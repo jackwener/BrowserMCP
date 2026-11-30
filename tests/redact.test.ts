@@ -14,3 +14,17 @@ it('leaves images and unchanged content alone', () => {
   expect(redactContent(content, [])).toBe(content);
   expect(redactContent(content, ['123456'])).toEqual([{ type: 'text', text: `token ${REDACTED}` }, content[1]]);
 });
+
+it('redacts host-known secrets in every session until removed', async () => {
+  const { Runtime } = await import('../src/runtime/runtime.js');
+  const rt = new Runtime();
+  const remove = rt.addSecrets(['stored-pass', 'abc']);
+  const again = rt.addSecrets(['stored-pass']);
+  expect([...await rt.sessionSecrets('none')]).toEqual(['stored-pass']);
+  rt.session('s1');
+  expect([...await rt.sessionSecrets('s1')]).toEqual(['stored-pass']);
+  remove();
+  expect([...await rt.sessionSecrets('s1')]).toEqual(['stored-pass']);
+  again();
+  expect([...await rt.sessionSecrets('s1')]).toEqual([]);
+});
