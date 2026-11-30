@@ -33,3 +33,34 @@ it('replaces in one pass, so a secret that is part of the marker does not corrup
   expect(redactText('a=secret b=secret', ['secret'])).toBe(`a=${REDACTED} b=${REDACTED}`);
   expect(redactText('x redacted y', ['redacted', 'x red'])).toBe(`${REDACTED}acted y`);
 });
+
+it('catches URL-encoded secrets and redacts structured log data', async () => {
+  const { redactValue } = await import('../src/shared/redact.js');
+  const secret = 'p@ss word&1';
+  const event = { kind: 'navigated', url: `https://x.test/login?user=kaze&pw=${encodeURIComponent(secret).replace(/%20/g, '+')}`, note: `raw ${secret}` };
+  const out = redactValue(event, [secret]);
+  expect(JSON.stringify(out)).not.toContain('p%40ss');
+  expect(out).toEqual({ kind: 'navigated', url: `https://x.test/login?user=kaze&pw=${REDACTED}`, note: `raw ${REDACTED}` });
+  expect(redactValue(event, [])).toBe(event);
+});
+
+it('filters log and browser-event notifications sent to MCP clients', async () => {
+  const { Runtime } = await import('../src/runtime/runtime.js');
+  const { createMcpServer } = await import('../src/mcp/server.js');
+  const { Client, InMemoryTransport } = await import('@modelcontextprotocol/client');
+  const rt = new Runtime();
+  const session = createMcpServer(rt, 'log-test');
+  const [c, s] = InMemoryTransport.createLinkedPair();
+  await session.server.connect(s);
+  const client = new Client({ name: 't', version: '0' }, { capabilities: {} });
+  const seen: unknown[] = [];
+  client.setNotificationHandler('notifications/message', (n: { params: { data: unknown } }) => { seen.push(n.params.data); });
+  await client.connect(c);
+  rt.addSecrets(['Sub-8831-pw']);
+  rt.emit('log', 'submitted Sub-8831-pw');
+  rt.emit('browser-event', { kind: 'navigated', session: 'mcp:log-test', url: 'https://x.test/?pw=Sub-8831-pw' });
+  await new Promise((r) => setTimeout(r, 50));
+  expect(JSON.stringify(seen)).not.toContain('Sub-8831');
+  expect(seen).toEqual([`submitted ${REDACTED}`, { kind: 'navigated', session: 'mcp:log-test', url: `https://x.test/?pw=${REDACTED}` }]);
+  await session.close();
+});

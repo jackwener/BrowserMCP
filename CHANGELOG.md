@@ -7,6 +7,7 @@
 - fix: a secret read in a js call stays redacted when the same call submits, navigates or closes its page: every Tab operation records the page's secret field values before it runs
 - fix: redaction replaces all secrets in one pass, so a secret that appears inside the marker no longer corrupts it
 - feat: `Runtime.allSecrets()` returns every secret seen or registered, for host outputs that do not pass through a tool result
+- fix: log notifications (`notifications/message`: runtime logs and browser events with their URLs) pass the same secret filter as tool results; URL-encoded secrets (a GET login form's query) are recognised
 
 ## 0.0.44 — 2026-12-01
 

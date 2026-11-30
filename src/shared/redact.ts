@@ -6,10 +6,14 @@
  */
 export const REDACTED = '[redacted secret]';
 
-/** The forms a secret takes in tool output: as is, and JSON-escaped inside a serialized envelope. */
+/**
+ * The forms a secret takes in output: as is, URL-encoded (a GET form puts it in the URL query, `+` for spaces) and
+ * JSON-escaped inside a serialized envelope.
+ */
 function forms(secret: string): string[] {
-  const escaped = JSON.stringify(secret).slice(1, -1);
-  return escaped === secret ? [secret] : [secret, escaped];
+  const url = encodeURIComponent(secret);
+  const base = [secret, url, url.replace(/%20/g, '+')];
+  return [...new Set(base.flatMap((v) => [v, JSON.stringify(v).slice(1, -1)]))];
 }
 
 /** One pass over the text: a marker already written is never matched again (a secret "secret" stays one marker). */
@@ -24,4 +28,14 @@ export function redactContent<T extends { type: string; text?: string }>(content
   const list = [...secrets];
   if (!list.length) return content;
   return content.map((c) => (c.type === 'text' && typeof c.text === 'string' ? { ...c, text: redactText(c.text, list) } : c));
+}
+
+/** Redact any JSON-serializable value (a log notification, an event): strings anywhere inside it. */
+export function redactValue<T>(value: T, secrets: Iterable<string>): T {
+  const list = [...secrets];
+  if (!list.length || value === undefined) return value;
+  if (typeof value === 'string') return redactText(value, list) as T;
+  const json = JSON.stringify(value);
+  const out = redactText(json, list);
+  return out === json ? value : JSON.parse(out) as T;
 }

@@ -11,7 +11,7 @@ import { ActionError, errorEnvelope } from '../api/errors.js';
 import { JsSession, safeStringify } from './js-session.js';
 import { buildInstructions, listDocs, readDocForContext, type DocContext } from '../docs/manifest.js';
 import { argsToShape, coerceArgs } from '../sites/schema.js';
-import { redactContent } from '../shared/redact.js';
+import { redactContent, redactValue } from '../shared/redact.js';
 
 type Content = Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>;
 type ToolResult = { content: Content; structuredContent?: Record<string, unknown>; isError?: boolean };
@@ -48,6 +48,7 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: { version?
   });
 
   // Every tool result leaves through here, so secret field values are removed here once, whatever code read them.
+  // Log notifications (below) pass the same filter.
   const run = async (fn: () => Promise<ToolResult>): Promise<ToolResult> => {
     let result: ToolResult;
     try { result = await fn(); } catch (err) { result = fail(err); }
@@ -184,13 +185,13 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: { version?
   rt.on('tools-changed', onToolsChanged);
   const onFeaturesChanged = (): void => { if (server.isConnected()) server.sendResourceListChanged(); };
   rt.on('features-changed', onFeaturesChanged);
-  const onLog = (msg: string): void => { if (server.isConnected()) void server.sendLoggingMessage({ level: 'info', logger: 'browsermcp', data: msg }).catch(() => {}); };
+  const onLog = (msg: string): void => { if (server.isConnected()) void server.sendLoggingMessage({ level: 'info', logger: 'browsermcp', data: redactValue(msg, rt.allSecrets()) }).catch(() => {}); };
   rt.on('log', onLog);
   const onBrowserEvent = (e: { kind: string; session?: string }): void => {
     if (!server.isConnected()) return;
     if (e.session && e.session !== `mcp:${sessionId}`) return;
     // tabs are not exposed as a resource, so tab events don't change any resource list — just relay them on the browser log channel.
-    void server.sendLoggingMessage({ level: 'info', logger: 'browser', data: e }).catch(() => {});
+    void server.sendLoggingMessage({ level: 'info', logger: 'browser', data: redactValue(e, rt.allSecrets()) }).catch(() => {});
   };
   rt.on('browser-event', onBrowserEvent);
   // sites pre-enabled by config apply to every session
