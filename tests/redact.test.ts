@@ -58,9 +58,9 @@ it('filters log and browser-event notifications sent to MCP clients', async () =
   await client.connect(c);
   rt.addSecrets(['Sub-8831-pw']);
   rt.emit('log', 'submitted Sub-8831-pw');
-  rt.emit('browser-event', { kind: 'navigated', session: 'mcp:log-test', url: 'https://x.test/?pw=Sub-8831-pw' });
+  rt.emit('browser-event', { kind: 'tab_navigated', session: 'mcp:log-test', page: 'p1', url: 'https://x.test/?pw=Sub-8831-pw' } as never);
   await new Promise((r) => setTimeout(r, 50));
   expect(JSON.stringify(seen)).not.toContain('Sub-8831');
-  expect(seen).toEqual([`submitted ${REDACTED}`, { kind: 'navigated', session: 'mcp:log-test', url: `https://x.test/?pw=${REDACTED}` }]);
+  expect(seen).toEqual([`submitted ${REDACTED}`, { kind: 'tab_navigated', session: 'mcp:log-test', page: 'p1', url: `https://x.test/?pw=${REDACTED}` }]);
   await session.close();
 });
