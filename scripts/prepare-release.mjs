@@ -26,7 +26,10 @@ if (compare(version, current) > 0) {
 const changelog = readFileSync('CHANGELOG.md', 'utf8');
 const heading = new RegExp(`^## ${version.replaceAll('.', '\\.')}($|\\s)`, 'm');
 if (!heading.test(changelog)) {
-  let body = notes;
+  // A leading "## Unreleased" section is the hand-written notes for this release: it becomes the release section,
+  // so released entries never stay listed as unreleased. Without one, commit subjects since the last tag are used.
+  const unreleased = /^# Changelog\n+## Unreleased\n+([\s\S]*?)(?=\n## |$)/.exec(changelog);
+  let body = notes || unreleased?.[1].trim() || '';
   if (!body) {
     const lastTag = execFileSync('git', ['describe', '--tags', '--match', 'v[0-9]*', '--abbrev=0'], { encoding: 'utf8' }).trim();
     const subjects = execFileSync('git', ['log', `${lastTag}..HEAD`, '--pretty=%s', '--no-merges'], { encoding: 'utf8' })
@@ -36,7 +39,7 @@ if (!heading.test(changelog)) {
   if (!body) throw new Error(`No changes or release notes found for ${version}`);
   if (!changelog.startsWith('# Changelog\n')) throw new Error('CHANGELOG.md must start with # Changelog');
   const date = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
-  const rest = changelog.slice('# Changelog\n'.length).trimStart();
+  const rest = (unreleased ? changelog.slice(unreleased[0].length) : changelog.slice('# Changelog\n'.length)).trimStart();
   writeFileSync('CHANGELOG.md', `# Changelog\n\n## ${version} — ${date}\n\n${body}\n\n${rest}`);
 }
 console.log(`Prepared browsermcp ${version}`);
