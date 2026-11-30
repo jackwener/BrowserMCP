@@ -16,13 +16,34 @@ function forms(secret: string): string[] {
   return [...new Set(base.flatMap((v) => [v, JSON.stringify(v).slice(1, -1)]))];
 }
 
-/** One pass over the text: a marker already written is never matched again (a secret "secret" stays one marker). */
+/**
+ * One pass, and markers are left alone: a marker written by an earlier pass (text filtered twice on its way out) is
+ * never matched again, so a secret "secret" stays one marker.
+ */
 export function redactText(text: string, secrets: Iterable<string>): string {
   // Longest first: a secret that contains another is replaced whole.
   const all = [...new Set([...secrets].filter((s) => s.length >= 4).flatMap(forms))].filter((s) => text.includes(s)).sort((a, b) => b.length - a.length);
   if (!all.length) return text;
-  return text.replace(new RegExp(all.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g'), () => REDACTED);
+  const pattern = new RegExp(all.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g');
+  return text.split(REDACTED).map((part) => part.replace(pattern, () => REDACTED)).join(REDACTED);
 }
+
+/**
+ * Page-side scan of one document (and its open shadow roots) for secret field values, as a self-contained expression:
+ * backends that reach every frame directly (a cross-origin iframe included) run it in each frame. Values under 4
+ * characters are not collected.
+ */
+export const SECRET_FIELD_SELECTOR = 'input[type=password],input[autocomplete~=one-time-code],input[autocomplete~=cc-number],input[autocomplete~=cc-csc],input[autocomplete~=current-password],input[autocomplete~=new-password]';
+export const SECRET_SCAN_JS = `(() => {
+  const out = new Set();
+  const visit = (root, depth) => {
+    if (depth > 6) return;
+    for (const el of root.querySelectorAll(${JSON.stringify(SECRET_FIELD_SELECTOR)})) { const v = el.value; if (typeof v === 'string' && v.length >= 4) out.add(v); }
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) visit(el.shadowRoot, depth + 1);
+  };
+  visit(document, 0);
+  return [...out].slice(0, 32);
+})()`;
 
 export function redactContent<T extends { type: string; text?: string }>(content: T[], secrets: Iterable<string>): T[] {
   const list = [...secrets];

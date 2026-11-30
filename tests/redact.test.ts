@@ -64,3 +64,9 @@ it('filters log and browser-event notifications sent to MCP clients', async () =
   expect(seen).toEqual([`submitted ${REDACTED}`, { kind: 'tab_navigated', session: 'mcp:log-test', page: 'p1', url: `https://x.test/?pw=${REDACTED}` }]);
   await session.close();
 });
+
+it('leaves markers from an earlier pass intact when text is filtered twice', () => {
+  const once = redactText('pw=secret', ['secret']);
+  expect(redactText(once, ['secret'])).toBe(`pw=${REDACTED}`);
+  expect(redactText(`${once} and secret`, ['secret', 'redacted'])).toBe(`pw=${REDACTED} and ${REDACTED}`);
+});

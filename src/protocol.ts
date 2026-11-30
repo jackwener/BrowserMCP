@@ -17,6 +17,8 @@ export type Action =
   | 'exec' | 'navigate' | 'tabs' | 'cookies' | 'screenshot'
   | 'network-capture-start' | 'network-capture-read'
   | 'wait-download' | 'cdp' | 'frames'
+  // secret field values in every frame of a page, for redaction (backends with the 'secrets' feature)
+  | 'secrets'
   // session & tab-lifecycle (Codex-style: name, claim, finalize)
   | 'session-name' | 'session-finalize' | 'user-tabs' | 'claim' | 'close-user-tabs' | 'mark'
   // native JavaScript dialogs (alert/confirm/prompt/beforeunload) block the page; the agent sees and answers them explicitly
@@ -216,7 +218,7 @@ export type BrowserEvent =
 export type HostToExt = { type: 'command'; command: Command } | { type: 'ready'; version: string };
 /** Advisory contract revision; individual capabilities and command results decide what works. */
 export const PROTOCOL_REVISION = 5;
-export type BrowserFeature = 'chrome-api' | 'streams' | 'extension-logs' | 'page-evaluate' | 'frame-evaluate' | 'cdp' | 'network' | 'frames' | 'dialogs' | 'console' | 'downloads' | 'viewport' | 'visibility' | 'webmcp';
+export type BrowserFeature = 'chrome-api' | 'streams' | 'extension-logs' | 'page-evaluate' | 'frame-evaluate' | 'cdp' | 'network' | 'frames' | 'dialogs' | 'console' | 'downloads' | 'viewport' | 'visibility' | 'webmcp' | 'secrets';
 export type ExtToHost =
   | { type: 'hello'; browserId: string; extensionVersion: string; protocolRevision?: number; features?: BrowserFeature[] }
   | { type: 'result'; result: Result }

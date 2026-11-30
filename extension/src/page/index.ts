@@ -11,6 +11,7 @@ import {
   type ReadTextArgs, type ReadTextResult, type DomClickArgs, type DomClickResult, type DomSnapshot, type ObserveFrameArgs, type FrameObservation, type ElementDetails,
 } from '../../../src/shared/page-contract.js';
 import { ARIA_REF_LINE } from '../../../src/shared/element-ref.js';
+import { SECRET_FIELD_SELECTOR as SECRET_FIELD } from '../../../src/shared/redact.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Injected = any;
@@ -1068,7 +1069,6 @@ export function check(args: CheckArgs): CheckResult {
  * one-time codes, card numbers and security codes. The host removes these strings from everything it returns to the
  * model, however the agent's code read them (evaluate, network, logs). Values under 4 characters are not tracked.
  */
-const SECRET_FIELD = 'input[type=password],input[autocomplete~=one-time-code],input[autocomplete~=cc-number],input[autocomplete~=cc-csc],input[autocomplete~=current-password],input[autocomplete~=new-password]';
 export function secretValues(): string[] {
   const out = new Set<string>();
   const visit = (root: Document | ShadowRoot, depth: number): void => {

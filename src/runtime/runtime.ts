@@ -311,7 +311,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> implements PageProvider
   async scanSecrets(sessionId: string, page: RuntimePage, timeoutMs = 500): Promise<void> {
     const state = this.sessions.get(sessionId);
     if (!state) return;
-    const values = await Promise.resolve().then(() => page.pageCall('secretValues', undefined, timeoutMs) as Promise<string[]>).catch(() => [] as string[]);
+    const values = await Promise.resolve().then(() => (page.secretValues ? page.secretValues(timeoutMs) : page.pageCall('secretValues', undefined, timeoutMs) as Promise<string[]>)).catch(() => [] as string[]);
     for (const v of Array.isArray(values) ? values : []) if (typeof v === 'string' && v.length >= 4 && state.secrets.size < 256) state.secrets.add(v);
   }
   /** Every secret any session has seen plus the host's: for host outputs that do not pass through a tool result. */

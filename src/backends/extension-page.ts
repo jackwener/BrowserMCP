@@ -230,6 +230,14 @@ class ExtensionPage implements ExtensionRuntimePage {
     })()`;
     return unwrapPageResult((await this.send('exec', { code, world: 'engine', ...(frame !== undefined && { frame }), ...(timeoutMs && { timeoutMs }) })).data);
   }
+  /**
+   * Secret field values in every frame. A backend with the `secrets` command scans each frame itself (cross-origin
+   * iframes included); otherwise the page module scans the top document and its same-origin frames.
+   */
+  async secretValues(timeoutMs = 500): Promise<string[]> {
+    if (this.bridge.extensionFeatures?.includes('secrets')) return ((await this.send('secrets', { timeoutMs })).data as string[]) ?? [];
+    return await this.pageCall('secretValues', undefined, timeoutMs) as string[];
+  }
   /** Live URL first; the sticky cache is only the fallback while a navigation is in flight. */
   async getCurrentUrl(): Promise<string | null> {
     try { const u = await this.evaluate('location.href') as unknown; if (typeof u === 'string' && u) { this._lastUrl = u; return u; } }

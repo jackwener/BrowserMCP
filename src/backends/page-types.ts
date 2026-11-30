@@ -42,4 +42,6 @@ export interface RuntimePage {
   aria(opts?: { viewport?: boolean }): Promise<string>;
   /** Call one function of the page-side module (extension/src/page) in the main frame or a frame path, without scrolling. */
   pageCall(fn: string, args?: unknown, timeoutMs?: number, frame?: FrameStep | FrameStep[]): Promise<unknown>;
+  /** Secret field values in every frame of the page (cross-origin included) when the backend reaches them all. */
+  secretValues?(timeoutMs?: number): Promise<string[]>;
 }
