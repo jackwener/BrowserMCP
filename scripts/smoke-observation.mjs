@@ -393,6 +393,34 @@ try {
   assert.equal((await js(`await tab.observe({cursor:${JSON.stringify(oldCursor)}})`)).error.code, 'stale_observation');
   console.log('Passed: scoped snapshots, large-branch expansion, bounded MCP output and immutable cursor pagination.');
 
+  // A page that links its "Password" label to the username field (quotes.toscrape.com does): a label locator must not
+  // fill a secret into it. Every act reports the field it typed into, and no tool result carries a secret field's value.
+  await page.evaluate(() => {
+    document.body.innerHTML = `<form id="login"><label for="username">Username</label><input type="text" id="username" name="username">
+      <label for="username">Password</label><input type="password" id="password" name="password"></form>
+      <form id="signup"><label for="nick">Nickname</label><input id="nick"><label for="pin">Passphrase</label><input id="pin" type="text"><input type="password" id="pw2"></form>`;
+  });
+  rt.session('observation-smoke').pages.set(String(tabId), transport);
+  const mislabeled = await js(`await tab.act({action:'fill', target:{label:'Password'}, value:'oops'})`);
+  assert.equal(mislabeled.error?.code, 'selector_ambiguous', JSON.stringify(mislabeled));
+  assert.match(mislabeled.error.message, /2 labels \("Username", "Password"\)/);
+  assert.match(mislabeled.error.message, /password field #password name=password \(no label\)/);
+  assert.equal(await page.evaluate(() => document.querySelector('#username').value), '', 'An ambiguous label must not be filled');
+  const typed = await tab.act({action:'fill', target:{selector:'#username'}, value:'kaze'});
+  assert.deepEqual(typed.field, {type:'text', name:'Username Password'});
+  const wrongType = await js(`await tab.act({action:'fill', target:{label:'Passphrase'}, value:'oops'})`);
+  assert.match(wrongType.error?.message ?? '', /names a text field, but this form has a password field/, JSON.stringify(wrongType));
+  await tab.act({action:'fill', target:{selector:'#password'}, value:'hunter2-"secret"'});
+  const leaked = await client.callTool({name:'js', arguments:{code:`nodeRepl.write(await tab.evaluate("document.querySelector('#password').value")); ({ direct: await tab.evaluate("document.querySelector('#password').value"), user: await tab.evaluate("document.querySelector('#username').value") })`}});
+  const leakedText = leaked.content.map(c => c.text ?? '').join('\n');
+  assert(!leakedText.includes('hunter2'), leakedText);
+  assert.equal((leakedText.match(/\[redacted secret\]/g) ?? []).length, 2, leakedText);
+  assert(leakedText.includes('"user":"kaze"'), 'Non-secret fields stay readable');
+  await page.evaluate(() => { document.body.innerHTML = '<p>moved on</p>'; });
+  const remembered = await js(`"was hunter2-\\"secret\\""`);
+  assert.equal(remembered.value, 'was [redacted secret]', 'A secret seen once stays redacted after the page moved on');
+  console.log('Passed: mislabeled credential fields are ambiguous, acts report their field, and secret values never leave a tool result.');
+
 } finally {
   await client?.close();
   await mcp?.close();

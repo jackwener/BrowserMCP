@@ -58,6 +58,8 @@ export interface SessionState {
   changes: { seq: number; entries: Array<SessionChange & { seq: number }> };
   /** Sites whose adapters were already suggested to this session. */
   suggestedSites: Set<string>;
+  /** Secret field values seen in this session's tabs; removed from every tool result (see shared/redact.ts). */
+  secrets: Set<string>;
   /** Tabs this session flagged as needing the user (reportIssue); cleared when the agent next uses the tab. */
   attention: Map<string, PageIssue & { atRun: number }>;
   /** Last failed tab.act per tab, so a following evaluate or dom click on that tab is reported as a fallback. */
@@ -187,7 +189,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> implements PageProvider
   session(id: string): SessionState {
     let s = this.sessions.get(id);
     if (!s) {
-      s = { id, createdAt: Date.now(), pages: new Map(), tabLocks: new Map(), enabledSites: new Map(), capabilities: new Set(), observationSeq: 0, observations: new Map(), refFrames: new Map(), webmcpCatalogs: new Map(), lastObserve: new Map(), netLog: new Map(), changes: { seq: 0, entries: [] }, suggestedSites: new Set(), attention: new Map(), actFailures: new Map(), finalized: false };
+      s = { id, createdAt: Date.now(), pages: new Map(), tabLocks: new Map(), enabledSites: new Map(), capabilities: new Set(), observationSeq: 0, observations: new Map(), refFrames: new Map(), webmcpCatalogs: new Map(), lastObserve: new Map(), netLog: new Map(), changes: { seq: 0, entries: [] }, suggestedSites: new Set(), secrets: new Set(), attention: new Map(), actFailures: new Map(), finalized: false };
       this.sessions.set(id, s);
     }
     return s;
@@ -290,6 +292,18 @@ export class Runtime extends EventEmitter<RuntimeEvents> implements PageProvider
       out.push({ site: site.site, commands: commands.slice(0, 15), ...(commands.length > 15 && { more: commands.length - 15 }) });
     }
     return out;
+  }
+  /**
+   * Secret field values in this session's tabs now, added to the ones seen before: a password typed earlier can still
+   * sit in a captured request body after the page moved on. A tab that does not answer quickly (a dialog is open, it is
+   * loading) is skipped this time.
+   */
+  async sessionSecrets(sessionId: string): Promise<Set<string>> {
+    const state = this.sessions.get(sessionId);
+    if (!state) return new Set();
+    const found = await Promise.all([...state.pages.values()].map((p) => (p.pageCall('secretValues', undefined, 800) as Promise<string[]>).catch(() => [] as string[])));
+    for (const values of found) for (const v of Array.isArray(values) ? values : []) if (typeof v === 'string' && v.length >= 4 && state.secrets.size < 256) state.secrets.add(v);
+    return state.secrets;
   }
   forgetPage(sessionId: string, pageId: string): void {
     const state = this.sessions.get(sessionId);

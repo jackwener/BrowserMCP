@@ -146,6 +146,8 @@ export interface ActResult {
   timings?: { resolveMs: number; actionMs: number; settleMs: number };
   /** Playwright-generated selector for locating the same element again. */
   selector?: string;
+  /** The text field an action resolved to: its input type and accessible name. Check it before trusting a fill (a page can mislabel fields). */
+  field?: { type: string; name: string };
   /** What the page did in response: a new document or URL, a DOM/form/scroll change, no change, or unknown (the page could not be read afterwards). */
   effect?: ActionEffect;
   /** Present when the page was still changing or loading when the settle wait ended. */

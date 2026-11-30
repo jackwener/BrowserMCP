@@ -11,6 +11,7 @@ import { ActionError, errorEnvelope } from '../api/errors.js';
 import { JsSession, safeStringify } from './js-session.js';
 import { buildInstructions, listDocs, readDocForContext, type DocContext } from '../docs/manifest.js';
 import { argsToShape, coerceArgs } from '../sites/schema.js';
+import { redactContent } from '../shared/redact.js';
 
 type Content = Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>;
 type ToolResult = { content: Content; structuredContent?: Record<string, unknown>; isError?: boolean };
@@ -46,7 +47,13 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: { version?
     instructions: `${adapterInstructions}\n\n${buildInstructions(docCtx())}`,
   });
 
-  const run = async (fn: () => Promise<ToolResult>): Promise<ToolResult> => { try { return await fn(); } catch (err) { return fail(err); } };
+  // Every tool result leaves through here, so secret field values are removed here once, whatever code read them.
+  const run = async (fn: () => Promise<ToolResult>): Promise<ToolResult> => {
+    let result: ToolResult;
+    try { result = await fn(); } catch (err) { result = fail(err); }
+    const secrets = await rt.sessionSecrets(sessionId).catch(() => new Set<string>());
+    return secrets.size ? { ...result, content: redactContent(result.content, secrets) } : result;
+  };
   type Extra = { signal?: AbortSignal; _meta?: { progressToken?: string | number }; sendNotification?: (n: { method: 'notifications/progress'; params: { progressToken: string | number; progress: number; total?: number; message?: string } }) => Promise<void> };
   // v2 ServerContext carries request state under `mcpReq` (signal, _meta, notify) — lift the pieces we use.
   const ctxExtra = (ctx: unknown): Extra => {

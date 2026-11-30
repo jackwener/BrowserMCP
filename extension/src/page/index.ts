@@ -161,6 +161,36 @@ function ambiguity(n: number, selector: string, visibleN: number, matches: Eleme
   return { code: 'selector_ambiguous', message: `${n} elements match ${selector}${visibleN ? ` (${visibleN} visible)` : ''}: ${list}${n > 8 ? `; …${n - 8} more` : ''}`, hint: `Act on one of these refs, or scope the locator with within (a container ref or selector).${substring}`, candidates };
 }
 
+// ── a label locator trusts the page's label → field links; a page can get them wrong ──
+const SECRET_WORD = /pass(?:word|wort|code|phrase)?|passwd|\bpin\b|密码|口令|パスワード|비밀번호/i;
+const TEXT_FIELD = 'input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=reset]):not([type=image]):not([type=checkbox]):not([type=radio]):not([type=file]),textarea';
+const labelTexts = (el: Element): string[] => [...new Set([...((el as HTMLInputElement).labels ?? [])].map(l => (l.textContent ?? '').replace(/\s+/g, ' ').trim()).filter(Boolean))];
+/**
+ * A label locator resolved to `el`. It is not a match when the page's own links contradict it: the field also carries a
+ * differently worded label (a copied `for=` pointing two labels at one field), or a password label landed on a field that
+ * is not a password field while the form has one. Either way the field the label names is ambiguous: list the form's
+ * text fields so the caller picks by ref. Returns null when nothing contradicts.
+ */
+function labelConflict(el: Element, label: string): ResolveFail | null {
+  const texts = labelTexts(el);
+  const form = (el as HTMLInputElement).form ?? el.closest('form') ?? el.ownerDocument;
+  const type = el instanceof HTMLInputElement ? el.type : el instanceof HTMLTextAreaElement ? 'textarea' : '';
+  let why: string | null = null;
+  if (texts.length > 1) why = `the page links ${texts.length} labels (${texts.map(t => `"${t.slice(0, 40)}"`).join(', ')}) to this one ${type || el.tagName.toLowerCase()} field`;
+  else if (SECRET_WORD.test(label) && type && type !== 'password' && form.querySelector('input[type=password]')) why = `label "${label}" names a ${type} field, but this form has a password field`;
+  if (!why) return null;
+  const fields = [...form.querySelectorAll(TEXT_FIELD)].filter(f => is(f, 'visible')).slice(0, 8);
+  if (!fields.includes(el)) fields.unshift(el);
+  const list = fields.map(f => { const c = candidate(f); const labels = labelTexts(f); return `[ref=${c.ref}] ${(f as HTMLInputElement).type || f.tagName.toLowerCase()} field${f.id ? ` #${f.id}` : ''}${(f as HTMLInputElement).name ? ` name=${(f as HTMLInputElement).name}` : ''}${labels.length ? ` labelled ${labels.map(t => `"${t.slice(0, 40)}"`).join(' + ')}` : ' (no label)'}`; }).join('; ');
+  return { error: { code: 'selector_ambiguous', message: `label "${label}" is ambiguous: ${why}. Fields in this form: ${list}`, hint: 'The page mislabels its fields. Pick the field by its ref (type, id and name show which is which) and do not type a secret into a field you have not identified.', candidates: fields.map(candidate) }, retry: false };
+}
+function fieldOf(el: Element): { type: string; name: string } | undefined {
+  if (el instanceof HTMLInputElement) return { type: el.type, name: nameOf(el).replace(/\s+/g, ' ').trim().slice(0, 80) };
+  if (el instanceof HTMLTextAreaElement) return { type: 'textarea', name: nameOf(el).replace(/\s+/g, ' ').trim().slice(0, 80) };
+  if ((el as HTMLElement).isContentEditable) return { type: 'contenteditable', name: nameOf(el).replace(/\s+/g, ' ').trim().slice(0, 80) };
+  return undefined;
+}
+
 /** Shared single-target selection; list queries deliberately keep all matches. */
 function singleTarget(matches: Element[], selector: string, name?: string): Element | ResolveFail {
   if (!matches.length) return { error: { code: 'not_found', message: `no element matches ${selector}`, ...frameHint() }, retry: true };
@@ -199,6 +229,7 @@ export async function resolve(args: ResolveArgs): Promise<ResolveOutcome> {
   if (!matches.length && fallback) { usedSelector = fallback; matches = query(fallback); }
   const el = strict ? singleTarget(matches, selector, args.name) : matches[0] ?? singleTarget(matches, selector, args.name);
   if ('error' in el) return el;
+  if (args.label !== undefined && usedSelector === selector) { const conflict = labelConflict(el, args.label); if (conflict) return conflict; }
   for (const st of states) {
     const r = stateOf(el, st);
     if (r.received === 'error:notconnected') return { error: { code: 'stale_ref', message: 'element detached during resolution' }, retry: true };
@@ -228,7 +259,7 @@ export async function resolve(args: ResolveArgs): Promise<ResolveOutcome> {
     hit: hit === 'done' ? 'target' : 'other',
     blocker: hit === 'done' ? null : (hit && hit.hitTargetDescription) || 'another element',
     editable: is(el, 'editable'), checkable, checked: checkable ? is(el, 'checked') : false, isSelect: tag === 'select',
-    ref: ariaRefOf(el), selector: replaySelector(el), usedSelector,
+    ref: ariaRefOf(el), selector: replaySelector(el), usedSelector, field: fieldOf(el),
   };
 }
 
@@ -496,9 +527,11 @@ export function readClickProbe(): boolean {
 /** HTMLElement.click() on a resolved element. No scroll, no hit-test, no mouse event — the caller already chose this instead of a pointer. */
 export function domClick(args: DomClickArgs): DomClickResult {
   let matches = query(args.selector);
-  if (!matches.length && args.fallback) matches = query(args.fallback);
+  const primary = matches.length > 0;
+  if (!primary && args.fallback) matches = query(args.fallback);
   const el = singleTarget(matches, args.selector, args.name);
   if ('error' in el) return el;
+  if (args.label !== undefined && primary) { const conflict = labelConflict(el, args.label); if (conflict) return conflict; }
   const enabled = stateOf(el, 'enabled');
   if (!enabled.matches) return { error: { code: 'not_enabled', message: `element is not enabled${enabled.received.startsWith('error:') ? ` (${enabled.received.slice(6)})` : ''}`, candidates: [candidate(el)] }, retry: true };
   rememberActionTarget(el);
@@ -1030,7 +1063,27 @@ export function check(args: CheckArgs): CheckResult {
   return { ok: failed.length === 0, failed, url: location.href, title: document.title, actual };
 }
 
-export const api = { check, resolve, resolveUpload, fileSelectionCount, pointInfo, focus, readValue, fill, isChecked, select, caretToEnd, actionTarget, clearActionTarget, activity, contentProbe, closedShadowCandidates, adoptShadowRoot, frameProbe, frameElement, clearFrameProbe, aria, observeFrame, visibleDom, readElement, find, findByQuery, elementAt, annotate, unannotate, armClickProbe, readClickProbe, domClick, readText };
+/**
+ * Current values of the secret fields in this document, its open shadow roots and same-origin frames: passwords,
+ * one-time codes, card numbers and security codes. The host removes these strings from everything it returns to the
+ * model, however the agent's code read them (evaluate, network, logs). Values under 4 characters are not tracked.
+ */
+const SECRET_FIELD = 'input[type=password],input[autocomplete~=one-time-code],input[autocomplete~=cc-number],input[autocomplete~=cc-csc],input[autocomplete~=current-password],input[autocomplete~=new-password]';
+export function secretValues(): string[] {
+  const out = new Set<string>();
+  const visit = (root: Document | ShadowRoot, depth: number): void => {
+    if (depth > 6) return;
+    for (const el of root.querySelectorAll(SECRET_FIELD)) { const v = (el as HTMLInputElement).value; if (v && v.length >= 4) out.add(v); }
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) visit(el.shadowRoot, depth + 1);
+      if (el instanceof HTMLIFrameElement || el instanceof HTMLFrameElement) { try { const d = el.contentDocument; if (d) visit(d, depth + 1); } catch { /* cross-origin */ } }
+    }
+  };
+  visit(document, 0);
+  return [...out].slice(0, 32);
+}
+
+export const api = { check, resolve, resolveUpload, fileSelectionCount, pointInfo, focus, readValue, fill, isChecked, select, caretToEnd, actionTarget, clearActionTarget, activity, contentProbe, closedShadowCandidates, adoptShadowRoot, frameProbe, frameElement, clearFrameProbe, aria, observeFrame, visibleDom, readElement, find, findByQuery, elementAt, annotate, unannotate, armClickProbe, readClickProbe, domClick, readText, secretValues };
 export type PageApi = typeof api;
 
 (globalThis as any)[PAGE_GLOBAL] = api;

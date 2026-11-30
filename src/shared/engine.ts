@@ -75,6 +75,17 @@ function innerSelector(t: ActTarget): string | null {
   if (t.text) return `internal:text=${q(t.text)}${nth}`;
   return null;
 }
+/**
+ * The name a semantic locator asked for, so the page can prefer the one whole-name match among substring matches.
+ * A label also travels as `label`: the page checks that the field it names does not carry conflicting labels.
+ */
+export function semanticName(t: ActTarget): { name?: string; label?: string } {
+  if (t.ref !== undefined && t.ref !== null || t.selector) return {};
+  if (t.role) return typeof t.name === 'string' ? { name: t.name } : {};
+  if (t.testid) return {};
+  if (typeof t.label === 'string') return { name: t.label, label: t.label };
+  return typeof t.name === 'string' ? { name: t.name } : {};
+}
 /** Secondary selector tried when the primary finds nothing (e.g. label → placeholder). */
 export function fallbackSelector(t: ActTarget): string | null {
   if (t.label && !t.role && !t.selector) { const f = `internal:attr=[placeholder=${JSON.stringify(t.label)}i]`; const scope = scopeSelector(t.within); return scope ? `${scope} >> ${f}` : f; }
@@ -221,7 +232,7 @@ async function resolve(io: ActIO, spec: ActSpec, target: ActTarget, timeoutMs: n
   let quietMiss = false;
   for (;;) {
     for (const align of spec.force ? [ALIGNMENTS[0]] : ALIGNMENTS) {
-      const res = await io.call('resolve', { selector, fallback, strict, states, align, ...(typeof target.name === 'string' && { name: target.name }) }, timeoutMs + 2000) as ResolveOutcome;
+      const res = await io.call('resolve', { selector, fallback, strict, states, align, ...semanticName(target) }, timeoutMs + 2000) as ResolveOutcome;
       if ('ok' in res && res.ok) {
         if (res.hit === 'other' && !spec.force) { last = { error: { code: 'intercepted', message: `${res.blocker ?? 'another element'} intercepts the ${spec.kind} point`, hint: 'Dismiss the overlay or use a different target from tab_find.' }, retry: true }; continue; }
         return res;
@@ -261,7 +272,7 @@ async function performAction(io: ActIO, spec: ActSpec): Promise<ActResult> {
   const r = await resolve(io, spec, spec.target, timeoutMs, started);
   if (io.pointOffset) { r.x += io.pointOffset.x; r.y += io.pointOffset.y; }
   if (spec.cursor && io.cursor) await io.cursor(r.x, r.y).catch(() => {});
-  const base: ActResult = { ok: true, kind: spec.kind, ref: r.ref, matches_n: r.matches_n, visible_n: r.matches_n, match_level: 'exact', point: { x: Math.round(r.x), y: Math.round(r.y) }, method: 'cdp', hit: r.hit, tag: r.tag, waitedMs: Date.now() - started, selector: r.selector ?? undefined };
+  const base: ActResult = { ok: true, kind: spec.kind, ref: r.ref, matches_n: r.matches_n, visible_n: r.matches_n, match_level: 'exact', point: { x: Math.round(r.x), y: Math.round(r.y) }, method: 'cdp', hit: r.hit, tag: r.tag, waitedMs: Date.now() - started, selector: r.selector ?? undefined, ...(r.field && { field: r.field }) };
   const focus = () => io.call('focus') as Promise<string>;
   const readValue = () => io.call('readValue') as Promise<string | null>;
   let expectedValue: string | null = null;
@@ -378,7 +389,7 @@ async function performUpload(io: ActIO, spec: ActSpec): Promise<ActResult> {
   const selector = targetToSelector(spec.target);
   if (!selector) throw new ActError('invalid_target', 'upload needs a file-input ref or a locator associated with one');
   const started = Date.now();
-  const resolved = await io.call('resolveUpload', { selector, fallback: fallbackSelector(spec.target), name: spec.target.name, files: files.length }) as import('./page-contract.js').UploadTarget | import('./page-contract.js').ResolveFail;
+  const resolved = await io.call('resolveUpload', { selector, fallback: fallbackSelector(spec.target), ...semanticName(spec.target), files: files.length }) as import('./page-contract.js').UploadTarget | import('./page-contract.js').ResolveFail;
   if (!('ok' in resolved)) throw new ActError(resolved.error.code, resolved.error.message, resolved.error.hint, resolved.error.candidates ? { candidates: resolved.error.candidates } : undefined);
   if (!io.setFiles) throw new ActError('unsupported', 'This runtime cannot upload files');
   await io.setFiles(files);
@@ -396,7 +407,7 @@ async function performDomClick(io: ActIO, spec: ActSpec): Promise<ActResult> {
   const started = Date.now();
   const before = await readActivity(io, true);
   const clicked = Date.now();
-  const res = await io.call('domClick', { selector, fallback: fallbackSelector(spec.target), name: spec.target.name }) as { ok?: true; error?: { code: string; message: string; hint?: string; candidates?: unknown[] }; ref?: string | null; tag?: string; selector?: string | null; x?: number; y?: number; matches_n?: number };
+  const res = await io.call('domClick', { selector, fallback: fallbackSelector(spec.target), ...semanticName(spec.target) }) as { ok?: true; error?: { code: string; message: string; hint?: string; candidates?: unknown[] }; ref?: string | null; tag?: string; selector?: string | null; x?: number; y?: number; matches_n?: number };
   if (!res || res.ok !== true) {
     const e = res?.error ?? { code: 'action_failed', message: 'DOM click failed' };
     throw new ActError(e.code, e.message, e.hint, e.candidates ? { candidates: e.candidates } : undefined);

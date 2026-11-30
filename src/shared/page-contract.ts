@@ -18,6 +18,8 @@ export interface ResolveArgs {
   align: { block: string; inline: string };
   /** The requested accessible name: of several substring matches, the one whose whole name equals it is the target. */
   name?: string;
+  /** The label a label locator asked for: a field the page also links to differently worded labels is ambiguous, not a match. */
+  label?: string;
 }
 
 /** One of several matches: ref to act on, accessible role and name, and the region it sits in (named landmark, form, dialog or shadow host). */
@@ -36,6 +38,8 @@ export interface Resolved {
   ref: string | null;
   /** Playwright-generated selector for replay */
   selector: string | null;
+  /** set for a text field: input type and accessible name */
+  field?: { type: string; name: string };
   usedSelector: string;
 }
 export interface ResolveFail { error: { code: string; message: string; hint?: string; candidates?: Candidate[] }; retry?: boolean }
@@ -77,7 +81,7 @@ export interface ReadTextArgs { maxChars?: number; start?: number; readId?: stri
 /** Linear document text from one bounded scan. `readId` and `nextStart` continue that same capture. */
 export interface ReadTextResult { readId: string; text: string; complete: boolean; reason?: 'budget' | 'scan_limit' | 'unbounded' | 'stale'; chars: number; start: number; nextStart?: number }
 
-export interface DomClickArgs { name?: string; selector: string; fallback: string | null }
+export interface DomClickArgs { name?: string; label?: string; selector: string; fallback: string | null }
 export interface UploadTarget { ok: true; ref: string | null; selector: string | null; matches_n: number }
 export interface DomClickOk { ok: true; ref: string | null; tag: string; selector: string | null; x: number; y: number }
 export type DomClickResult = DomClickOk | ResolveFail

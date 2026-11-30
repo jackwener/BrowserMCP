@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fix: a label locator no longer fills a field the page mislabels: a field with several differently worded labels, or a password label on a non-password field next to a password field, fails with `selector_ambiguous` listing the form's fields; label targets prefer the exact whole label; fill/type outcomes report the `field` typed into
+- feat: secret field values (passwords, one-time codes, card numbers) are redacted from every tool result, whatever code read them
 - feat: Playwright-style calls in js (`tab.click`, `tab.locator(...).click()`, `page.goto`, `waitForSelector` …) fail with a hint naming the Tab call that does the job
 
 ## 0.0.43 — 2026-11-13

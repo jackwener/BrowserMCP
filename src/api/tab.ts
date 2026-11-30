@@ -15,7 +15,7 @@ import { networkDetail, networkSummary } from './network.js';
 import { compactAria } from '../shared/aria-tree.js';
 import { observationPage } from './observation.js';
 import { waitForContent, type ContentState } from './content-wait.js';
-import { targetToSelector, fallbackSelector, frameSteps } from '../shared/engine.js';
+import { targetToSelector, fallbackSelector, semanticName, frameSteps } from '../shared/engine.js';
 import type { ContentProbe, Target, FindResult, QueryFindResult, ElementAtResult, Expectation, CheckResult, ReadTextResult, FrameObservation, FrameOwner, DomSnapshot, ElementDetails, ResolveFail } from '../shared/page-contract.js';
 import type { DialogInfo, DownloadWaitResult, FrameStep } from '../protocol.js';
 import type { SessionContext } from './context.js';
@@ -46,6 +46,8 @@ export interface ActionOutcome {
   matches_n?: number;
   navigated?: boolean; url?: string; title?: string; timedOut?: boolean;
   ref?: string;
+  /** For fill/type: the field typed into (input type and accessible name). A page can mislabel fields; check it before relying on the fill. */
+  field?: { type: string; name: string };
   /** For fill/type, true only when the settled value matches the requested result. */
   filled?: boolean; verified?: boolean; actual?: string;
   checked?: boolean; changed?: boolean; selected?: string[]; files?: number;
@@ -320,7 +322,7 @@ export class Tab {
         };
         const capture = (frame: FrameStep[], ref?: string, root = false) => page.pageCall('observeFrame', {
           format: opts.format ?? 'aria', viewport, ...(ref && { ref }),
-          ...(root && { start: opts.start, limit: opts.limit, ...(selector && { selector, fallback: fallbackSelector(opts.target!), name: 'name' in opts.target! ? opts.target!.name : undefined }) }),
+          ...(root && { start: opts.start, limit: opts.limit, ...(selector && { selector, fallback: fallbackSelector(opts.target!), ...semanticName(opts.target!) }) }),
         }, 5000, frame) as Promise<FrameObservation>;
         const root = await capture(base, opts.ref, true);
         Object.assign(out, render(root, base, opts.ref));
@@ -404,7 +406,7 @@ export class Tab {
       if ('target' in opts) {
         const selector = targetToSelector(opts.target);
         if (!selector) throw new ActionError('invalid_target', 'Exact read needs a ref or locator.', 'Use find({x,y}) first for a screenshot coordinate.');
-        const result = await page.pageCall('readElement', { selector, fallback: fallbackSelector(opts.target), name: 'name' in opts.target ? opts.target.name : undefined, limit: 1 }, undefined, opts.target.frame) as ElementDetails | ResolveFail;
+        const result = await page.pageCall('readElement', { selector, fallback: fallbackSelector(opts.target), ...semanticName(opts.target), limit: 1 }, undefined, opts.target.frame) as ElementDetails | ResolveFail;
         if ('error' in result) throw new ActionError(result.error.code, result.error.message, result.error.hint);
         this.rememberRefs([result.ref], frameSteps(opts.target.frame));
         return result;
@@ -457,6 +459,7 @@ export class Tab {
           ...(r.matches_n > 1 ? { matches_n: r.matches_n } : {}),
           ...(r.navigated ? { navigated: true, ...(r.url !== undefined && { url: r.url }) } : {}),
           ...(r.ref ? { ref: r.ref } : {}),
+          ...((action === 'fill' || action === 'type') && r.field ? { field: r.field } : {}),
           ...(r.filled !== undefined ? { filled: r.filled, verified: r.verified, actual: r.actual } : {}),
           ...(r.checked !== undefined ? { checked: r.checked, changed: r.changed } : {}),
           ...(r.selected !== undefined ? { selected: r.selected } : {}),
