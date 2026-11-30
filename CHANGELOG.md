@@ -4,6 +4,9 @@
 
 - feat: `Runtime.addSecrets(values)` lets a host redact secrets it already knows (stored credentials) from every tool result, including values in frames the page scan cannot read
 - fix: release notes come from the leading Unreleased section, which the release consumes
+- fix: a secret read in a js call stays redacted when the same call submits, navigates or closes its page: every Tab operation records the page's secret field values before it runs
+- fix: redaction replaces all secrets in one pass, so a secret that appears inside the marker no longer corrupts it
+- feat: `Runtime.allSecrets()` returns every secret seen or registered, for host outputs that do not pass through a tool result
 
 ## 0.0.44 — 2026-12-01
 
