@@ -419,6 +419,11 @@ try {
   await page.evaluate(() => { document.body.innerHTML = '<p>moved on</p>'; });
   const remembered = await js(`"was hunter2-\\"secret\\""`);
   assert.equal(remembered.value, 'was [redacted secret]', 'A secret seen once stays redacted after the page moved on');
+  // Read, then submit/navigate in the same js call: the field is gone when the result leaves, the value must not be.
+  await page.evaluate(() => { document.body.innerHTML = '<form><input type="password" id="pw2"></form>'; document.querySelector('#pw2').value = 'Sub-8831-pw'; });
+  const gone = await client.callTool({name:'js', arguments:{code:`let v = await tab.evaluate("document.querySelector('#pw2').value"); await tab.evaluate("document.body.innerHTML = '<p>submitted</p>'"); v`}});
+  const goneText = gone.content.map(c => c.text ?? '').join('\n');
+  assert(!goneText.includes('Sub-8831'), goneText);
   console.log('Passed: mislabeled credential fields are ambiguous, acts report their field, and secret values never leave a tool result.');
 
 } finally {

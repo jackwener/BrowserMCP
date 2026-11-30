@@ -130,6 +130,8 @@ export class Tab {
       const page = this.bound ?? await this.ctx.rt.pageFor(this.ctx.sessionId, this.id);
       const flagged = state.attention.get(this.id);
       if (flagged && flagged.atRun !== (state.js?.runs ?? 0)) this.ctx.rt.clearAttention(this.ctx.sessionId, this.id, this.tabId);
+      // Before the operation: it may submit, navigate or close, and the result is redacted only when the js call ends.
+      await this.ctx.rt.scanSecrets(this.ctx.sessionId, page);
       return await fn(page);
     } finally { release(); }
   }

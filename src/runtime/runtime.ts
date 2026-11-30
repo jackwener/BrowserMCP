@@ -301,9 +301,24 @@ export class Runtime extends EventEmitter<RuntimeEvents> implements PageProvider
   async sessionSecrets(sessionId: string): Promise<Set<string>> {
     const state = this.sessions.get(sessionId);
     if (!state) return new Set(this.knownSecrets.keys());
-    const found = await Promise.all([...state.pages.values()].map((p) => (p.pageCall('secretValues', undefined, 800) as Promise<string[]>).catch(() => [] as string[])));
-    for (const values of found) for (const v of Array.isArray(values) ? values : []) if (typeof v === 'string' && v.length >= 4 && state.secrets.size < 256) state.secrets.add(v);
+    await Promise.all([...state.pages.values()].map((p) => this.scanSecrets(sessionId, p, 800)));
     return this.knownSecrets.size ? new Set([...state.secrets, ...this.knownSecrets.keys()]) : state.secrets;
+  }
+  /**
+   * Remember the secret field values on one page. Tab operations call this before they run: a submit, navigation or
+   * close in the same js call would otherwise remove the field before the result is redacted.
+   */
+  async scanSecrets(sessionId: string, page: RuntimePage, timeoutMs = 500): Promise<void> {
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+    const values = await Promise.resolve().then(() => page.pageCall('secretValues', undefined, timeoutMs) as Promise<string[]>).catch(() => [] as string[]);
+    for (const v of Array.isArray(values) ? values : []) if (typeof v === 'string' && v.length >= 4 && state.secrets.size < 256) state.secrets.add(v);
+  }
+  /** Every secret any session has seen plus the host's: for host outputs that do not pass through a tool result. */
+  allSecrets(): Set<string> {
+    const out = new Set(this.knownSecrets.keys());
+    for (const state of this.sessions.values()) for (const v of state.secrets) out.add(v);
+    return out;
   }
   /** Secrets the host already knows (stored credentials): redacted everywhere, including frames the page scan cannot read. */
   private knownSecrets = new Map<string, number>();

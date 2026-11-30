@@ -12,12 +12,12 @@ function forms(secret: string): string[] {
   return escaped === secret ? [secret] : [secret, escaped];
 }
 
+/** One pass over the text: a marker already written is never matched again (a secret "secret" stays one marker). */
 export function redactText(text: string, secrets: Iterable<string>): string {
   // Longest first: a secret that contains another is replaced whole.
-  const all = [...new Set([...secrets].filter((s) => s.length >= 4).flatMap(forms))].sort((a, b) => b.length - a.length);
-  let out = text;
-  for (const s of all) if (out.includes(s)) out = out.split(s).join(REDACTED);
-  return out;
+  const all = [...new Set([...secrets].filter((s) => s.length >= 4).flatMap(forms))].filter((s) => text.includes(s)).sort((a, b) => b.length - a.length);
+  if (!all.length) return text;
+  return text.replace(new RegExp(all.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g'), () => REDACTED);
 }
 
 export function redactContent<T extends { type: string; text?: string }>(content: T[], secrets: Iterable<string>): T[] {

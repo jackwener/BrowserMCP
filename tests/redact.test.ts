@@ -28,3 +28,8 @@ it('redacts host-known secrets in every session until removed', async () => {
   again();
   expect([...await rt.sessionSecrets('s1')]).toEqual([]);
 });
+
+it('replaces in one pass, so a secret that is part of the marker does not corrupt it', () => {
+  expect(redactText('a=secret b=secret', ['secret'])).toBe(`a=${REDACTED} b=${REDACTED}`);
+  expect(redactText('x redacted y', ['redacted', 'x red'])).toBe(`${REDACTED}acted y`);
+});
