@@ -12,7 +12,7 @@ export default defineAdapter({
   ],
   async run({ tab, args }) {
     await ensureOnBili(tab);
-    const bvid = await resolveBvid(args.bvid);
+    const bvid = await resolveBvid(args.bvid, tab);
     const selectedPage = parsePageArg(args.page);
 
     const viewData = await biliApi(tab, '/x/web-interface/view', { bvid });

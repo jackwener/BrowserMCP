@@ -15,7 +15,8 @@ export interface DocEntry {
   description?: string;
   when?: { backends?: Array<'extension' | 'electron' | 'none'>; capabilities?: string[] };
 }
-export interface DocContext { backend: 'extension' | 'electron' | 'none'; capabilities: string[] }
+/** `caller: 'remote'`: the session is an agent on another computer (embedded hosts only); its instructions say what that excludes. */
+export interface DocContext { backend: 'extension' | 'electron' | 'none'; capabilities: string[]; caller?: 'local' | 'remote' }
 
 export const DOCS_MANIFEST: DocEntry[] = [
   { name: 'instructions', mode: 'included' },
@@ -76,7 +77,7 @@ export function applies(d: DocEntry, ctx: DocContext): boolean {
 const instructionsCache = new Map<string, string>();
 /** Concatenate all `included` docs that apply → MCP server instructions (memoized per context). */
 export function buildInstructions(ctx: DocContext): string {
-  const key = `${ctx.backend}|${[...ctx.capabilities].sort().join(',')}`;
+  const key = `${ctx.backend}|${ctx.caller ?? 'local'}|${[...ctx.capabilities].sort().join(',')}`;
   const cached = instructionsCache.get(key);
   if (cached !== undefined) return cached;
   const parts: string[] = [];

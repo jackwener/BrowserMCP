@@ -1,7 +1,32 @@
 // Shared helpers for the Bilibili adapters. Files starting with `_` are not commands.
 import { errors } from '@jackwener/browsermcp/adapter-sdk';
-import { createHash } from 'node:crypto';
-import https from 'node:https';
+
+/** MD5 of the UTF-8 text, as hex (WBI signing). Web APIs only, so the adapter runs in any JavaScript sandbox. */
+export function md5Hex(text) {
+  const bytes = new TextEncoder().encode(text);
+  const words = new Uint32Array(((bytes.length + 8 >>> 6) + 1) * 16);
+  for (let i = 0; i < bytes.length; i++) words[i >> 2] |= bytes[i] << (i % 4 * 8);
+  words[bytes.length >> 2] |= 0x80 << (bytes.length % 4 * 8);
+  words[words.length - 2] = bytes.length * 8;
+  words[words.length - 1] = Math.floor(bytes.length / 0x20000000);
+  const S = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+  const K = Array.from({ length: 64 }, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 2 ** 32) >>> 0);
+  let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+  for (let block = 0; block < words.length; block += 16) {
+    let a = a0, b = b0, c = c0, d = d0;
+    for (let i = 0; i < 64; i++) {
+      const round = i >> 4;
+      const f = round === 0 ? (b & c) | (~b & d) : round === 1 ? (d & b) | (~d & c) : round === 2 ? b ^ c ^ d : c ^ (b | ~d);
+      const g = round === 0 ? i : round === 1 ? (5 * i + 1) % 16 : round === 2 ? (3 * i + 5) % 16 : (7 * i) % 16;
+      const sum = (a + f + K[i] + words[block + g]) >>> 0;
+      const shift = S[round * 4 + i % 4];
+      a = d; d = c; c = b;
+      b = (b + ((sum << shift) | (sum >>> (32 - shift)))) >>> 0;
+    }
+    a0 = (a0 + a) >>> 0; b0 = (b0 + b) >>> 0; c0 = (c0 + c) >>> 0; d0 = (d0 + d) >>> 0;
+  }
+  return [a0, b0, c0, d0].map((v) => [0, 8, 16, 24].map((s) => ((v >>> s) & 0xff).toString(16).padStart(2, '0')).join('')).join('');
+}
 
 /** Be on bilibili.com so page-context fetches to api.bilibili.com carry the .bilibili.com session cookies. */
 export async function ensureOnBili(tab) {
@@ -102,7 +127,7 @@ export async function wbiSign(tab, params) {
   }
   // Bilibili WBI verification expects %20 for spaces, not + (URLSearchParams default).
   const query = new URLSearchParams(sorted).toString().replace(/\+/g, '%20');
-  sorted.w_rid = createHash('md5').update(query + mixinKey).digest('hex');
+  sorted.w_rid = md5Hex(query + mixinKey);
   return sorted;
 }
 
@@ -130,35 +155,28 @@ export async function resolveUid(tab, input) {
   return mid;
 }
 
-/** Resolve a BV id, bilibili.com video URL, or b23.tv short link → a BV id. */
-export function resolveBvid(input) {
+/**
+ * Resolve a BV id, bilibili.com video URL, or b23.tv short link → a BV id. A short link is opened in `tab` (it
+ * redirects to the video page on bilibili.com, where the caller's API requests already run).
+ */
+export async function resolveBvid(input, tab) {
   const trimmed = String(input).trim();
-  if (/^BV[A-Za-z0-9]+$/i.test(trimmed)) return Promise.resolve(trimmed);
+  if (/^BV[A-Za-z0-9]+$/i.test(trimmed)) return trimmed;
   try {
     const parsed = new URL(trimmed);
     if (/(\.|^)bilibili\.com$/i.test(parsed.hostname)) {
       const match = parsed.pathname.match(/\/(?:video|bangumi\/play)\/(BV[A-Za-z0-9]+)/i);
-      if (match) return Promise.resolve(match[1]);
+      if (match) return match[1];
     }
   } catch {
     // Non-URL inputs fall through to b23.tv short-code resolution.
   }
   const shortCode = trimmed.replace(/^https?:\/\//, '').replace(/^(www\.)?b23\.tv\//, '');
-  if (!/^[A-Za-z0-9]+$/.test(shortCode)) {
-    return Promise.reject(errors.argument(`Cannot resolve BV ID from invalid input: ${trimmed}`));
-  }
-  const url = 'https://b23.tv/' + shortCode;
-  return new Promise((resolve, reject) => {
-    const req = https.get(url, (res) => {
-      const location = res.headers.location;
-      const match = location && location.match(/\/video\/(BV[A-Za-z0-9]+)/);
-      res.resume();
-      if (match) resolve(match[1]);
-      else reject(errors.argument(`Cannot resolve BV ID from short URL: ${trimmed}`));
-    });
-    req.on('error', reject);
-    req.setTimeout(4000, () => { req.destroy(); reject(errors.upstream(`Timeout resolving short URL: ${trimmed}`)); });
-  });
+  if (!/^[A-Za-z0-9]+$/.test(shortCode)) throw errors.argument(`Cannot resolve BV ID from invalid input: ${trimmed}`);
+  const landed = await tab.goto('https://b23.tv/' + shortCode, { timeoutMs: 15000 });
+  const match = String(landed?.url ?? '').match(/\/video\/(BV[A-Za-z0-9]+)/);
+  if (!match) throw errors.argument(`Cannot resolve BV ID from short URL: ${trimmed}`, 'Pass the BV id or the full bilibili.com video URL.');
+  return match[1];
 }
 
 // ---------------------------------------------------------------------------

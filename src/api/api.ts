@@ -33,6 +33,10 @@ export function createAgentApi(rt: Runtime, sessionId: string): AgentApi & { com
     return new Browser(rt.backend() === 'electron' ? 'embedded' : 'chrome', rt.backend() === 'electron' ? 'electron' : 'extension', ctx);
   };
 
+  // Adapters are saved as files and later run by every session on this computer; a remote session may use them, not write them.
+  const local = (api: string): void => {
+    if (state.caller === 'remote') throw new ActionError('not_available_remotely', `${api} writes adapter files on this computer and is not available to a remote session.`, 'Use the existing adapters (sites.search, sites.run), or ask the user to define the tool from a local session.');
+  };
   const siteBase = {
     search: (q: string, limit = 20) => rt.registry.search(q, limit),
     list: async () => rt.registry.sites(),
@@ -78,12 +82,12 @@ export function createAgentApi(rt: Runtime, sessionId: string): AgentApi & { com
     recon: { discover: async (tab: Tab, opts) => { const log = await tab.network.read({ limit: 2000 }); return tab.use((page) => discoverEndpoints(page, { ...opts, network: log.entries as Array<Record<string, unknown>> })); } },
     tools: {
       // In js, an explicit function can be passed directly; its source is saved as the adapter.
-      define: (def: ToolDefinition | (Omit<ToolDefinition, 'func'> & { func?: string | ((ctx: Record<string, unknown>) => unknown) })) => rt.defineTool({ ...def, func: typeof def.func === 'function' ? def.func.toString() : (def.func as unknown) instanceof PageFunction ? (def.func as unknown as PageFunction).source : def.func } as ToolDefinition),
-      try: (draftId, args, expect) => rt.tryToolDraft(draftId, args, expect, sessionId),
-      activate: (draftId) => rt.activateToolDraft(draftId),
-      discard: async (draftId) => rt.discardToolDraft(draftId),
+      define: async (def: ToolDefinition | (Omit<ToolDefinition, 'func'> & { func?: string | ((ctx: Record<string, unknown>) => unknown) })) => { local('tools.define'); return rt.defineTool({ ...def, func: typeof def.func === 'function' ? def.func.toString() : (def.func as unknown) instanceof PageFunction ? (def.func as unknown as PageFunction).source : def.func } as ToolDefinition); },
+      try: async (draftId, args, expect) => { local('tools.try'); return rt.tryToolDraft(draftId, args, expect, sessionId); },
+      activate: async (draftId) => { local('tools.activate'); return rt.activateToolDraft(draftId); },
+      discard: async (draftId) => { local('tools.discard'); return rt.discardToolDraft(draftId); },
       list: async () => rt.listTools(),
-      remove: (site: string, name: string) => rt.removeTool(site, name),
+      remove: async (site: string, name: string) => { local('tools.remove'); return rt.removeTool(site, name); },
     },
     session: { id: sessionId },
   };

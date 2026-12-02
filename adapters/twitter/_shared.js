@@ -1,7 +1,5 @@
 // Shared helpers for the X/Twitter adapters. Files starting with `_` are not commands.
 import { errors } from '@jackwener/browsermcp/adapter-sdk';
-import fs from 'node:fs';
-import path from 'node:path';
 
 // The public web bearer token (same one x.com's own site uses); pairs with the ct0 cookie for CSRF.
 export const BEARER = 'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';

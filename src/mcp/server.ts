@@ -8,7 +8,7 @@ import { z } from 'zod';
 import type { Runtime } from '../runtime/runtime.js';
 import { createAgentApi, type AgentApi } from '../api/agent.js';
 import { ActionError, errorEnvelope } from '../api/errors.js';
-import { JsSession, safeStringify } from './js-session.js';
+import { JsSession, safeStringify, type JsGuestFactory } from './js-session.js';
 import { buildInstructions, listDocs, readDocForContext, type DocContext } from '../docs/manifest.js';
 import { argsToShape, coerceArgs } from '../sites/schema.js';
 import { redactContent, redactValue } from '../shared/redact.js';
@@ -33,10 +33,24 @@ function fail(err: unknown): ToolResult {
 }
 export interface SessionServer { server: McpServer; api: AgentApi; close(): Promise<void> }
 
-export function createMcpServer(rt: Runtime, sessionId: string, opts: { version?: string } = {}): SessionServer {
+export interface McpServerOptions {
+  version?: string;
+  /**
+   * `remote`: the client is an agent on another computer. Its js cells and the adapters it runs execute in `guest`
+   * (a sandbox with no Node and no network of its own), and the backend lets it work only in web pages.
+   */
+  caller?: 'local' | 'remote';
+  /** Where js cells run. Required for remote callers; local sessions default to a Node worker. */
+  guest?: JsGuestFactory;
+}
+
+export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerOptions = {}): SessionServer {
+  const remote = opts.caller === 'remote';
+  if (remote && !opts.guest?.moduleUrl) throw new Error('A remote session needs a sandboxed guest that can import adapter modules');
   const api = createAgentApi(rt, sessionId);
   const state = rt.session(sessionId);
-  const docCtx = (): DocContext => ({ backend: rt.backend(), capabilities: rt.features() });
+  state.caller = remote ? 'remote' : 'local';
+  const docCtx = (): DocContext => ({ backend: rt.backend(), capabilities: rt.features(), ...(remote && { caller: 'remote' as const }) });
   const availableSites = rt.registry.sites();
   const adapterSummary = availableSites.length
     ? `Available site adapters: ${availableSites.slice(0, 12).map(s => `${s.site} (${s.commands} commands)`).join(', ')}${availableSites.length > 12 ? '; more in sites_search' : ''}.`
@@ -63,7 +77,7 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: { version?
   };
   /** Run a long site command with progress heartbeats (when the host passed a progressToken) and cancellation. */
   const runSiteWithProgress = async (site: string, command: string, args: Record<string, unknown>, extra: Extra): Promise<ToolResult> => {
-    const cmd = await rt.registry.resolve(site, command);
+    const cmd = await rt.registry.describe(site, command);
     const coerced = coerceArgs(cmd.args, args);
     const token = extra._meta?.progressToken;
     const started = Date.now();
@@ -111,14 +125,20 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: { version?
 
   // ── code mode ──
   const jsGlobals = { helper: api.helper, agent: api.agent, browser: api.agent.browser, sites: api.sites, recon: api.recon, tools: api.tools, session: api.session };
+  const resetStreams = async (): Promise<void> => { if (rt.hasFeature('streams')) await rt.browserCommand('streams-reset', { session: `mcp:${sessionId}` }); };
+  const jsSession = (): JsSession => state.js ??= new JsSession(jsGlobals, resetStreams, opts.guest);
+  if (remote) state.runInGuest = (file, context) => jsSession().invoke(opts.guest!.moduleUrl!(file), context);
+  const replKind = remote
+    ? 'Persistent JavaScript REPL in a browser sandbox (remote session): no Node — no require, process, Buffer or files — and no network of its own; web APIs (URL, TextEncoder, crypto, atob/btoa, setTimeout) are available. Use tab.evaluate for page code and tab.fetchJson for site requests.'
+    : 'Persistent Node REPL:';
   server.registerTool('js', {
-    title: 'Browser JavaScript REPL', description: 'Primary browser workspace. Persistent Node REPL: variables, functions, classes and top-level await; use let for reusable bindings. Pre-bound browser, sites, tools, recon. Discover and claim an existing tab first; use helper.navigate_tab({tabId, url}) to reuse it. Only open_tab or browser.tabs.new explicitly creates a tab. helper exposes the same typed commands as MCP, including close_tab. observe returns a compact action map, not HTML; follow nextCursor with tab.observe({cursor}) for remaining captured pages, or scope with {target:{selector:"#main"}}. tab.read() returns an object: use result.text and tab.read(result.next) to continue. For focused content use tab.read({target:{role:"main"}}) or an article locator. Wait for SPA content with tab.expect({target:{selector:"article"},visible:true},{timeoutMs:15000}); use a unique target when multiple articles exist. tab.evaluate defaults to 10000 ms; pass timeoutMs for longer work. Reuse tab across calls; await tab.act({action:"click", target:{ref:"..."}}) with an observed ref, then observe. Batch determined steps and return at new decision points. Await API calls; dispatched API work is drained before returning. Ordinary errors preserve bindings. Last expression is returned; do not use top-level return. nodeRepl.write(value) adds output. Page JS uses tab.evaluate. docs_get with no arguments returns quickstart/topics; api-reference with member:"Tab.act" gives exact types.',
+    title: 'Browser JavaScript REPL', description: 'Primary browser workspace. ' + replKind + ' variables, functions, classes and top-level await; use let for reusable bindings. Pre-bound browser, sites, tools, recon. Discover and claim an existing tab first; use helper.navigate_tab({tabId, url}) to reuse it. Only open_tab or browser.tabs.new explicitly creates a tab. helper exposes the same typed commands as MCP, including close_tab. observe returns a compact action map, not HTML; follow nextCursor with tab.observe({cursor}) for remaining captured pages, or scope with {target:{selector:"#main"}}. tab.read() returns an object: use result.text and tab.read(result.next) to continue. For focused content use tab.read({target:{role:"main"}}) or an article locator. Wait for SPA content with tab.expect({target:{selector:"article"},visible:true},{timeoutMs:15000}); use a unique target when multiple articles exist. tab.evaluate defaults to 10000 ms; pass timeoutMs for longer work. Reuse tab across calls; await tab.act({action:"click", target:{ref:"..."}}) with an observed ref, then observe. Batch determined steps and return at new decision points. Await API calls; dispatched API work is drained before returning. Ordinary errors preserve bindings. Last expression is returned; do not use top-level return. nodeRepl.write(value) adds output. Page JS uses tab.evaluate. docs_get with no arguments returns quickstart/topics; api-reference with member:"Tab.act" gives exact types.',
     inputSchema: { code: z.string(), timeoutMs: z.number().int().min(1).max(1_800_000).default(300_000), maxChars: z.number().int().min(1000).max(120_000).default(12_000).describe('result text budget; retain large data in a variable and return only relevant parts') },
     annotations: { openWorldHint: true, destructiveHint: true },
   }, async ({ code, timeoutMs, maxChars }, extra) => run(async () => {
-    if (!state.js) state.js = new JsSession(jsGlobals, async () => { if (rt.hasFeature('streams')) await rt.browserCommand('streams-reset', { session: `mcp:${sessionId}` }); });
+    const js = jsSession();
     const changesFrom = state.changes.seq;
-    const r = await state.js.run(code, { timeoutMs, signal: ctxExtra(extra).signal });
+    const r = await js.run(code, { timeoutMs, signal: ctxExtra(extra).signal });
     await syncSiteTools();
     const changes = await rt.changesSince(sessionId, changesFrom).catch(() => undefined);
     const friction = rt.frictionSince(sessionId, changesFrom);

@@ -4,6 +4,11 @@ import { JsSession } from '../src/mcp/js-session.js';
 import { createMcpServer } from '../src/mcp/server.js';
 import { Runtime } from '../src/runtime/runtime.js';
 import type { RuntimePage } from '../src/backends/page-types.js';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { pack, unpack } from '../src/mcp/js-guest.mjs';
 
 const sessions: JsSession[] = [];
 const repl = (globals = {}) => { const s = new JsSession(globals); sessions.push(s); return s; };
@@ -120,4 +125,34 @@ it('runs discovery → observe → act → verify → cleanup through MCP and th
     await call('session_finish');
     expect(finalized).toBe(true);
   } finally { await client.close(); await session.close(); await rt.shutdown(); }
+});
+
+describe('guest bridge', () => {
+  it('runs an adapter module with its own bound context, alongside a waiting cell', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'browsermcp-invoke-'));
+    const file = path.join(dir, 'title.js');
+    writeFileSync(file, 'export default { run: async ({ tab, args }) => ({ title: await tab.title(), n: args.n, later: await tab.child().then(c => c.name()) }) };');
+    const s = repl({});
+    const child = { name: async () => 'child' };
+    const cell = s.run('await new Promise(r => setTimeout(r, 100)); "cell"');
+    const invoked = await s.invoke(pathToFileURL(file).href, { tab: { title: async () => 'Title', child: async () => child }, args: { n: 2 } });
+    expect(invoked).toEqual({ ok: true, value: { title: 'Title', n: 2, later: 'child' } });
+    expect((await cell).value).toBe('cell');
+    const broken = path.join(dir, 'broken.js');
+    writeFileSync(broken, 'export default { run: async () => { throw Object.assign(new Error("nope"), { code: "auth_required" }); } };');
+    expect(await s.invoke(pathToFileURL(broken).href, {})).toMatchObject({ ok: false, error: { code: 'auth_required', message: 'nope' } });
+  });
+
+  it('packs values JSON cannot carry for a bridge without structured clone', () => {
+    const value = { u: undefined, list: [1, undefined], big: 10n ** 20n, inf: -Infinity, nan: NaN, zero: -0, bytes: new Uint8Array([0, 255, 7]), buffer: new Uint16Array([1, 2]).buffer };
+    const back = unpack(pack(value));
+    expect(back.u).toBeUndefined();
+    expect(back.list).toEqual([1, undefined]);
+    expect(back.big).toBe(10n ** 20n);
+    expect(back.inf).toBe(-Infinity);
+    expect(Number.isNaN(back.nan)).toBe(true);
+    expect(Object.is(back.zero, -0)).toBe(true);
+    expect(back.bytes).toEqual(new Uint8Array([0, 255, 7]));
+    expect(new Uint16Array(back.buffer)).toEqual(new Uint16Array([1, 2]));
+  });
 });

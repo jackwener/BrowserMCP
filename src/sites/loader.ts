@@ -94,6 +94,8 @@ export class SiteRegistry {
   constructor(private sources: Source[] = []) {}
 
   /** Replace the source list (later overrides earlier). */
+  /** Every source directory, in override order (where adapter modules may be loaded from). */
+  sourceDirs(): string[] { return this.sources.map((s) => s.dir); }
   setSources(sources: Source[]): void { this.sources = sources; this.index = null; }
   addSource(source: Source): void { this.sources.push(source); this.index = null; }
 
@@ -276,15 +278,28 @@ export class SiteRegistry {
     return hits.sort((a, b) => b.score - a.score).slice(0, limit);
   }
 
-  /** Load a command with its `run` implementation. Resolves aliases via the index. */
-  async resolve(site: string, name: string): Promise<AdapterCommand> {
+  private async locate(site: string, name: string): Promise<{ name: string; file: string }> {
     const bucket = this.map().get(site);
     let file = bucket?.get(name);
     if (!file) {
       const alias = (await this.all()).find((c) => c.site === site && c.aliases?.includes(name));
-      if (alias) file = bucket?.get(alias.name);
+      if (alias) { file = bucket?.get(alias.name); name = alias.name; }
     }
     if (!file) throw Object.assign(new Error(`Unknown command ${site}/${name}`), { code: 'unknown_command' });
-    return this.toCommand(site, name, file, await this.importDescriptor(file));
+    return { name, file };
+  }
+
+  /** Load a command with its `run` implementation. Resolves aliases via the index. */
+  async resolve(site: string, name: string): Promise<AdapterCommand> {
+    const found = await this.locate(site, name);
+    return this.toCommand(site, name, found.file, await this.importDescriptor(found.file));
+  }
+
+  /** A command's metadata and module file, without importing the module (for running it somewhere else). */
+  async describe(site: string, name: string): Promise<Omit<AdapterCommand, 'run'> & { file: string }> {
+    const found = await this.locate(site, name);
+    const meta = (await this.all()).find((c) => c.site === site && c.name === found.name);
+    if (!meta) throw Object.assign(new Error(`${site}/${found.name} failed to load; see the host log`), { code: 'adapter_load' });
+    return { ...meta, name, file: found.file };
   }
 }

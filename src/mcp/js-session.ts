@@ -2,7 +2,7 @@ import { compactErrorData } from '../api/errors.js';
 import { readDoc } from '../docs/manifest.js';
 import { selectApiReference } from '../docs/surface.js';
 import { PageFunction } from '../shared/api-contract.js';
-/** Persistent Node REPL with a per-session worker and a bridge to the existing object model. */
+/** Persistent REPL with a per-session guest (a worker, or a sandboxed renderer) and a bridge to the existing object model. */
 import { Worker } from 'node:worker_threads';
 import { Tab } from '../api/tab.js';
 import { Browser } from '../api/browser.js';
@@ -11,9 +11,51 @@ export interface JsRunResult { value: unknown; writes: string[]; images: Array<{
 export interface JsImage { mimeType?: string; base64?: string; bytes?: Uint8Array | ArrayBuffer }
 type ActiveRun = { id: number; phase: 'running' | 'draining'; output: JsRunResult; finish: (result: JsRunResult) => void };
 
+/**
+ * Where agent code runs. The guest (js-guest.mjs) speaks the same messages everywhere:
+ * host → guest `run` (a cell), `invoke` (an adapter module), `reply`; guest → host `call`, `write`, `log`, `image`,
+ * `draining`, `done`, `fatal`.
+ */
+export interface JsGuest {
+  post(message: unknown): void;
+  /** Text the guest printed outside the bridge (a module writing to stdout). */
+  onOutput?(listener: (text: string) => void): void;
+  onMessage(listener: (message: any) => void): void;
+  /** The guest is gone (crashed, killed, exited); `reason` says why. */
+  onExit(listener: (reason: { code: string; message: string }) => void): void;
+  terminate(): Promise<void>;
+  /** Keep the host process alive while a run is active (worker threads only). */
+  ref?(): void;
+  unref?(): void;
+}
+/** `globals`: the encoded bindings every cell sees. `moduleUrl`: how the guest imports an adapter file. */
+export type JsGuestFactory = ((init: { globals: unknown }) => JsGuest) & { moduleUrl?(file: string): string };
+
+/** The local guest: a worker thread with the in-process V8 REPL and full Node. */
+export const workerGuest: JsGuestFactory = ({ globals }) => {
+  const worker = new Worker(new URL('./js-worker.mjs', import.meta.url), { workerData: { globals }, execArgv: [], stdout: true, stderr: true });
+  worker.unref();
+  return {
+    post: message => worker.postMessage(message),
+    // Node modules may print outside the injected console. Never let that corrupt Native Messaging/stdio.
+    onOutput: listener => { for (const stream of [worker.stdout, worker.stderr]) stream.on('data', data => listener(String(data))); },
+    onMessage: listener => worker.on('message', listener),
+    onExit: listener => {
+      worker.on('error', error => listener({ code: 'js_worker_failed', message: error.message }));
+      worker.on('exit', () => listener({ code: 'js_worker_exited', message: 'The JavaScript worker exited.' }));
+    },
+    terminate: async () => { await worker.terminate(); },
+    ref: () => worker.ref(),
+    unref: () => worker.unref(),
+  };
+};
+
+export interface JsInvokeResult { ok: boolean; value?: unknown; error?: JsRunResult['error'] }
+
 export class JsSession {
-  private worker?: Worker;
+  private worker?: JsGuest;
   private active?: ActiveRun;
+  private invocations = new Map<number, (result: JsInvokeResult) => void>();
   private tail: Promise<unknown> = Promise.resolve();
   private generation = 0;
   private disposed = false;
@@ -25,7 +67,7 @@ export class JsSession {
   private drainWaiters = new Set<() => void>();
   runs = 0;
 
-  constructor(private readonly globals: Record<string, unknown>, private readonly onReset?: () => Promise<void>) {}
+  constructor(private readonly globals: Record<string, unknown>, private readonly onReset?: () => Promise<void>, private readonly guest: JsGuestFactory = workerGuest) {}
 
   status(): { state: 'idle' | 'running' | 'draining'; generation: number; pendingCalls: number; cleanupError?: string } {
     return { state: this.active ? this.active.phase : (this.pendingCalls || this.cleanup) ? 'draining' : 'idle', generation: this.generation, pendingCalls: this.pendingCalls + (this.cleanup ? 1 : 0), ...(this.cleanupError && { cleanupError: this.cleanupError }) };
@@ -65,6 +107,8 @@ export class JsSession {
     this.worker = undefined;
     this.generation++;
     if (worker) void worker.terminate().catch(() => {});
+    for (const finish of this.invocations.values()) finish({ ok: false, error: { name: 'Error', code: code === 'js_timeout' || code === 'js_cancelled' ? 'command_outcome_unknown' : code, message, hint: 'The adapter ran in this session\'s JavaScript guest, which was stopped. Inspect the page before retrying.' } });
+    this.invocations.clear();
     const active = this.active;
     if (active) active.finish({ ...active.output, error: { name: 'Error', code, message,
       hint: 'JavaScript bindings were cleared. Already dispatched API operations may still complete; inspect the page before retrying.',
@@ -124,19 +168,24 @@ export class JsSession {
     else if (!output.writes.at(-1)?.endsWith(hint)) output.writes.push(hint);
   }
 
-  private startWorker(): Worker {
+  private startWorker(): JsGuest {
     if (this.worker) return this.worker;
     const globals = ['object', Object.entries(this.globals).map(([name, value]) => [name, name === 'sites' ? ['remote', this.reference(value as object)] : this.encode(value)])];
-    const worker = new Worker(new URL('./js-worker.mjs', import.meta.url), { workerData: { globals }, execArgv: [], stdout: true, stderr: true });
+    const worker = this.guest({ globals });
     this.worker = worker;
-    // Node modules may print outside the injected console. Never let that corrupt Native Messaging/stdio.
-    for (const stream of [worker.stdout, worker.stderr]) stream.on('data', data => {
-      if (worker === this.worker && this.active) this.appendWrite(this.active.output, String(data));
-    });
-    worker.on('message', (message) => {
+    worker.onOutput?.(text => { if (worker === this.worker && this.active) this.appendWrite(this.active.output, text); });
+    worker.onMessage((message) => {
       if (worker !== this.worker) return;
       if (message.kind === 'fatal') { this.stop('js_worker_failed', message.error.message); return; }
       if (message.kind === 'call') { void this.call(worker, message); return; }
+      const invocation = this.invocations.get(message.run);
+      if (invocation) {
+        if (message.kind !== 'done') return;
+        this.invocations.delete(message.run);
+        try { invocation(message.ok ? { ok: true, value: this.decode(message.value) } : { ok: false, error: message.error }); }
+        catch (error) { invocation({ ok: false, error: { name: 'Error', message: String(error) } }); }
+        return;
+      }
       const active = this.active;
       if (!active || active.id !== message.run) return;
       try {
@@ -158,15 +207,28 @@ export class JsSession {
         if (message.kind === 'done') active.finish(active.output);
       }
     });
-    worker.on('error', error => { if (worker === this.worker) this.stop('js_worker_failed', error.message); });
-    worker.on('exit', () => { if (worker === this.worker) this.stop('js_worker_exited', 'The JavaScript worker exited.'); });
-    worker.unref();
+    worker.onExit(reason => { if (worker === this.worker) this.stop(reason.code, reason.message); });
     return worker;
   }
 
-  private async call(worker: Worker, message: any): Promise<void> {
-    if (this.active?.id !== message.run) {
-      worker.postMessage({ kind: 'reply', id: message.id, error: { code: 'js_inactive', message: 'This js call has finished. Await all API operations before returning.' } });
+  /**
+   * Run an adapter module inside the guest, with `context` (tab, sites, recon, args) bound to this invocation.
+   * Unlike cells, invocations do not queue: an adapter may run while a cell that called it waits.
+   */
+  invoke(module: string, context: Record<string, unknown>): Promise<JsInvokeResult> {
+    if (this.disposed) return Promise.resolve({ ok: false, error: { name: 'Error', code: 'js_closed', message: 'JavaScript session was closed.' } });
+    return new Promise(resolve => {
+      const worker = this.startWorker();
+      const id = ++this.runs;
+      worker.ref?.();
+      this.invocations.set(id, result => { if (!this.active && !this.invocations.size) worker.unref?.(); resolve(result); });
+      worker.post({ kind: 'invoke', run: id, module, context: this.encode(context) });
+    });
+  }
+
+  private async call(worker: JsGuest, message: any): Promise<void> {
+    if (this.active?.id !== message.run && !this.invocations.has(message.run)) {
+      worker.post({ kind: 'reply', id: message.id, error: { code: 'js_inactive', message: 'This js call has finished. Await all API operations before returning.' } });
       return;
     }
     this.pendingCalls++;
@@ -195,10 +257,10 @@ export class JsSession {
       }
       const args = this.decodeCall(message.args);
       const value = await Reflect.apply(target, receiver, args);
-      if (worker === this.worker) worker.postMessage({ kind: 'reply', id: message.id, value: this.encode(value) });
+      if (worker === this.worker) worker.post({ kind: 'reply', id: message.id, value: this.encode(value) });
     } catch (error) {
       const e = error as (Error & { code?: string; hint?: string; data?: unknown }) | null | undefined;
-      if (worker === this.worker) worker.postMessage({ kind: 'reply', id: message.id, error: { name: e?.name ?? 'Error', message: e?.message ?? String(error), code: e?.code, hint: e?.hint, data: e?.data && typeof e.data === 'object' ? compactErrorData(e.data as Record<string, unknown>) : undefined } });
+      if (worker === this.worker) worker.post({ kind: 'reply', id: message.id, error: { name: e?.name ?? 'Error', message: e?.message ?? String(error), code: e?.code, hint: e?.hint, data: e?.data && typeof e.data === 'object' ? compactErrorData(e.data as Record<string, unknown>) : undefined } });
     } finally {
       this.pendingCalls--;
       if (!this.pendingCalls) { for (const resolve of this.drainWaiters) resolve(); this.drainWaiters.clear(); }
@@ -208,7 +270,7 @@ export class JsSession {
   private execute(code: string, timeoutMs: number, signal?: AbortSignal): Promise<JsRunResult> {
     return new Promise(resolve => {
       const worker = this.startWorker();
-      worker.ref();
+      worker.ref?.();
       const id = ++this.runs;
       const timer = setTimeout(() => this.stop(this.pendingCalls ? 'command_outcome_unknown' : 'js_timeout', `JavaScript exceeded ${timeoutMs} ms and was stopped.`), timeoutMs);
       const cancel = () => this.stop(this.pendingCalls ? 'command_outcome_unknown' : 'js_cancelled', 'JavaScript execution was cancelled.');
@@ -216,11 +278,11 @@ export class JsSession {
         clearTimeout(timer);
         signal?.removeEventListener('abort', cancel);
         this.active = undefined;
-        worker.unref();
+        if (!this.invocations.size) worker.unref?.();
         resolve(result);
       } };
       signal?.addEventListener('abort', cancel, { once: true });
-      worker.postMessage({ kind: 'run', run: id, code });
+      worker.post({ kind: 'run', run: id, code });
     });
   }
 }

@@ -3,10 +3,14 @@ import { walkTimeline } from './_shared.js';
 
 const restart = () => errors.argument('Search cursor expired or does not match this search', 'Start without cursor. Continue with the same query and sort before navigating, refreshing, or starting another X search.');
 
+// Cursors are base64url JSON; web APIs only, so the adapter runs in any JavaScript sandbox.
+const toBase64Url = (text) => btoa(String.fromCharCode(...new TextEncoder().encode(text))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const fromBase64Url = (value) => new TextDecoder().decode(Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)));
+
 function decodeCursor(value, query, sort) {
   if (!value) return null;
   try {
-    const c = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+    const c = JSON.parse(fromBase64Url(value));
     if (c.v === 1 && c.query === query && c.sort === sort && typeof c.tab === 'string' &&
         Number.isFinite(c.document) && Number.isSafeInteger(c.first) && c.first > 0 &&
         typeof c.request === 'string' && Number.isSafeInteger(c.offset) && c.offset >= 0) return c;
@@ -139,7 +143,7 @@ export default defineAdapter({
         const nextOffset = offset + rows.length;
         if (rows.length === limit || result.complete || Date.now() >= deadline && rows.length) {
           const more = nextOffset < result.rows.length || !result.complete;
-          return { rows, ...(more && { nextCursor: Buffer.from(JSON.stringify({ ...cursor, offset: nextOffset })).toString('base64url') }) };
+          return { rows, ...(more && { nextCursor: toBase64Url(JSON.stringify({ ...cursor, offset: nextOffset })) }) };
         }
       }
       if (Date.now() >= deadline || Date.now() - lastProgress >= 15_000) throw errors.upstream('Timed out waiting for the X search page to load more results', 'Check the search page in X and retry with the same cursor, or start a new search without cursor. A timeout does not mean there are no more results.');

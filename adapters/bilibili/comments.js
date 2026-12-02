@@ -28,7 +28,7 @@ export default defineAdapter({
   ],
   async run({ tab, args }) {
     await ensureOnBili(tab);
-    const bvid = await resolveBvid(args.bvid);
+    const bvid = await resolveBvid(args.bvid, tab);
     const limit = Math.min(Math.max(1, Number(args.limit) || 20), MAX_LIMIT);
     const parent = args.parent != null ? Number(args.parent) : null;
 

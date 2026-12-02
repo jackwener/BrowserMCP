@@ -48,7 +48,7 @@ export default defineAdapter({
   ],
   async run({ tab, args }) {
     await ensureOnBili(tab);
-    const bvid = await resolveBvid(args.bvid);
+    const bvid = await resolveBvid(args.bvid, tab);
     const viewData = await biliApi(tab, '/x/web-interface/view', { bvid });
     const cid = viewData?.cid;
     const upMid = viewData?.owner?.mid;

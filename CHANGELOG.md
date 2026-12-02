@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- feat: the js bridge's guest half (`js-guest.mjs`) runs in any JavaScript realm and runs adapter modules with a context bound to the call (`JsSession.invoke`); where cells run is pluggable (`createMcpServer(rt, id, { caller: 'remote', guest })`): a remote session's cells and adapters run in its guest, never in this process, and it cannot write adapters
+- refactor(adapters): built-in adapters use web APIs only (bilibili WBI md5 and b23.tv short links, X search cursors), enforced by a test, so they run in a sandbox without Node
 - feat: `Runtime.noteSecrets(values)` records secret values the browser observed outside any session (a form the user submitted); they are redacted everywhere for the life of the process
 - fix: redacting already-redacted text leaves its markers intact (output filtered twice on the way out)
 - feat: backends with the `secrets` feature scan every frame of a page for secret field values, cross-origin iframes included; others keep the top-document scan

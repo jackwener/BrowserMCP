@@ -14,7 +14,7 @@ export default defineAdapter({
     const selectedPage = parsePageArg(args.page);
     const input = String(args.bvid ?? '').trim();
     const urlMatch = input.match(/bilibili\.com\/(?:video|bangumi\/play)\/(BV[A-Za-z0-9]+)/i);
-    const bvid = urlMatch ? urlMatch[1] : await resolveBvid(input);
+    const bvid = urlMatch ? urlMatch[1] : await resolveBvid(input, tab);
 
     const d = await biliApi(tab, '/x/web-interface/view', { bvid });
     const stat = d.stat || {};

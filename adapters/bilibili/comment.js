@@ -15,7 +15,7 @@ export default defineAdapter({
     const message = String(args.message ?? '').trim();
     if (!message) throw errors.argument('Comment message cannot be empty');
     const parent = args.parent != null ? Number(args.parent) : null;
-    const bvid = await resolveBvid(args.bvid);
+    const bvid = await resolveBvid(args.bvid, tab);
 
     const viewData = await biliApi(tab, '/x/web-interface/view', { bvid });
     const oid = viewData?.aid;

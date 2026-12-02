@@ -18,6 +18,7 @@ import { createExtensionPage } from '../backends/extension-page.js';
 import type { RuntimePage } from '../backends/page-types.js';
 import { JsSession } from '../mcp/js-session.js';
 import { Tab, createAgentApi, type AgentApi } from '../api/agent.js';
+import { ActionError } from '../api/errors.js';
 
 export type Backend = 'extension' | 'electron' | 'none';
 
@@ -65,6 +66,13 @@ export interface SessionState {
   /** Last failed tab.act per tab, so a following evaluate or dom click on that tab is reported as a fallback. */
   actFailures: Map<string, { run: number; code: string; target?: string }>;
   finalized: boolean;
+  /**
+   * `remote`: an agent on another computer. Its code (js cells and every adapter it runs) executes in the session's
+   * sandboxed guest, never in this process, and the backend lets it work only in web pages. Set once, at creation.
+   */
+  caller: 'local' | 'remote';
+  /** Remote sessions: run an adapter module in the session's guest (set by the MCP server that owns the guest). */
+  runInGuest?: (file: string, context: Record<string, unknown>) => Promise<{ ok: boolean; value?: unknown; error?: { name?: string; message: string; code?: string; hint?: string; data?: unknown } }>;
 }
 
 /** A problem a page shows the agent: detected from the main document's HTTP status, or reported by the agent with tab.reportIssue. */
@@ -189,7 +197,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> implements PageProvider
   session(id: string): SessionState {
     let s = this.sessions.get(id);
     if (!s) {
-      s = { id, createdAt: Date.now(), pages: new Map(), tabLocks: new Map(), enabledSites: new Map(), capabilities: new Set(), observationSeq: 0, observations: new Map(), refFrames: new Map(), webmcpCatalogs: new Map(), lastObserve: new Map(), netLog: new Map(), changes: { seq: 0, entries: [] }, suggestedSites: new Set(), secrets: new Set(), attention: new Map(), actFailures: new Map(), finalized: false };
+      s = { id, createdAt: Date.now(), pages: new Map(), tabLocks: new Map(), enabledSites: new Map(), capabilities: new Set(), observationSeq: 0, observations: new Map(), refFrames: new Map(), webmcpCatalogs: new Map(), lastObserve: new Map(), netLog: new Map(), changes: { seq: 0, entries: [] }, suggestedSites: new Set(), secrets: new Set(), attention: new Map(), actFailures: new Map(), finalized: false, caller: 'local' };
       this.sessions.set(id, s);
     }
     return s;
@@ -391,10 +399,31 @@ export class Runtime extends EventEmitter<RuntimeEvents> implements PageProvider
   isManagedPage(page: RuntimePage): page is ManagedRuntimePage { return typeof (page as ManagedRuntimePage).claim === 'function'; }
 
   async runSite(site: string, name: string, args: Record<string, unknown>, opts: { timeoutMs?: number; signal?: AbortSignal; sessionId?: string } = {}): Promise<CommandRunResult | CommandRunError> {
-    const cmd = await this.registry.resolve(site, name);
+    const cmd = await this.adapterCommand(site, name, opts.sessionId ?? this.adapterCallContext.getStore()?.sessionId);
     // a session already using this site's commands needs no suggestion of them
     if (opts.sessionId) this.sessions.get(opts.sessionId)?.suggestedSites.add(cmd.site);
     return this.runCommand(cmd, args, opts);
+  }
+
+  /**
+   * A command ready to run for this caller. A remote session's adapters run in its sandboxed guest: the module is
+   * imported there, never here, and its context (tab, sites, recon) crosses the same bridge as js cells.
+   */
+  private async adapterCommand(site: string, name: string, sessionId?: string): Promise<AdapterCommand> {
+    const state = sessionId ? this.sessions.get(sessionId) : undefined;
+    if (state?.caller !== 'remote') return this.registry.resolve(site, name);
+    const { file, ...meta } = await this.registry.describe(site, name);
+    const runInGuest = state.runInGuest;
+    return {
+      ...meta,
+      run: async ({ signal: _signal, ...context }) => {
+        if (!runInGuest) throw new ActionError('capability_unavailable', 'This remote session has no JavaScript sandbox to run adapters in.');
+        const result = await runInGuest(file, context as Record<string, unknown>);
+        if (result.ok) return result.value;
+        const e = result.error ?? { message: 'Adapter failed' };
+        throw Object.assign(new Error(e.message), { code: e.code ?? 'command_failed', ...(e.hint && { hint: e.hint }), ...(e.data && typeof e.data === 'object' ? { details: e.data } : {}) });
+      },
+    };
   }
 
   private async runCommand(cmd: AdapterCommand, args: Record<string, unknown>, opts: { timeoutMs?: number; signal?: AbortSignal; sessionId?: string } = {}): Promise<CommandRunResult | CommandRunError> {

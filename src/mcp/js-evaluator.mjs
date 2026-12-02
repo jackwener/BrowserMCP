@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { locateSyntaxError } from './js-guest.mjs';
 
 export async function createEvaluator() {
   const inspector = new Session();
@@ -63,18 +64,4 @@ export async function createEvaluator() {
       } finally { await post('Runtime.releaseObjectGroup', { objectGroup }); }
     },
   };
-}
-
-/** Point a syntax error at the cell's own line, with two lines of context on each side. */
-function locateSyntaxError(error, code, line, column) {
-  const lines = code.split(/\r?\n/);
-  if (line < 0 || line >= lines.length) return;
-  const first = Math.max(0, line - 2), last = Math.min(lines.length - 1, line + 2);
-  const width = String(last + 1).length;
-  const excerpt = [];
-  for (let i = first; i <= last; i++) {
-    excerpt.push(`${String(i + 1).padStart(width)} | ${lines[i]}`);
-    if (i === line) excerpt.push(`${' '.repeat(width)} | ${' '.repeat(Math.max(0, column))}^`);
-  }
-  try { error.message = `${error.message} (line ${line + 1}, column ${column + 1})\n${excerpt.join('\n')}`; } catch { /* frozen error */ }
 }
