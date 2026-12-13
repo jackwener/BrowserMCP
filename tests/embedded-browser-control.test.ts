@@ -15,7 +15,7 @@ function contents(profile: Session, url: string) {
     attach() { this.attached = true; },
     detach() { this.attached = false; },
     isAttached() { return this.attached; },
-    sendCommand: vi.fn(async (method: string) => method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'root' } } } : {}),
+    sendCommand: vi.fn(async (method: string, _params?: unknown, _session?: string): Promise<unknown> => method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'root' } } } : {}),
   });
   return Object.assign(new EventEmitter(), { id: Math.random(), isDestroyed: () => false, getURL: () => url, getTitle: () => url, loadURL: async () => {}, isLoadingMainFrame: () => false, session: profile, debugger: debuggerApi }) as unknown as WebContents & { debugger: typeof debuggerApi };
 }
@@ -69,6 +69,7 @@ describe('browser targets beyond tabs', () => {
         page(home, 'https://unrelated.example/');
         return { ok: true, kind: 'click' };
       },
+      agentTurn: (run: () => Promise<unknown>) => run(),
       dispose() {},
     });
     const result = (await run('mcp:s', 'act', { page: site.id, act: { kind: 'click', target: { ref: 'e1' } } })).data as { openedTabs: unknown[] };
@@ -181,23 +182,13 @@ describe('pending browser decisions', () => {
     expect(() => backend.removePending(backend.addPending(home, { kind: 'device_chooser', title: 'x.com wants a serial port', choices: ['dev-1', 'cancel'] }, () => {}))).not.toThrow();
   });
 
-  it('turns page dialogs and suppressed file choosers into pending items answered through the debugger', async () => {
+  it('turns page dialogs into pending items answered through the debugger', async () => {
     const { backend, page, run } = fixture();
     const x = page(home, 'https://upload.example/');
     backend.bindSession('mcp:s', home);
     await backend.registry.acquire('mcp:s', x.id);
     await run('mcp:s', 'dialog', { page: x.id, dialogOp: 'get' });
     const native = x.wc.debugger;
-    expect(native.sendCommand).toHaveBeenCalledWith('Page.setInterceptFileChooserDialog', { enabled: true }, undefined);
-
-    native.emit('message', {}, 'Page.fileChooserOpened', { frameId: 'root', mode: 'selectSingle', backendNodeId: 42 }, '');
-    const [chooser] = backend.pendingFor('mcp:s');
-    expect(chooser).toMatchObject({ kind: 'file_chooser', tab: x.id, choices: ['select', 'cancel'], fields: { files: { type: 'string[]' } } });
-    await expect(run('mcp:s', 'pending-resolve', { pendingId: chooser.id, answer: { choice: 'select', files: ['relative.txt'] } })).rejects.toMatchObject({ code: 'invalid_args' });
-    await expect(run('mcp:s', 'pending-resolve', { pendingId: chooser.id, answer: { choice: 'select', files: ['/a', '/b'] } })).rejects.toMatchObject({ code: 'invalid_args' });
-    await run('mcp:s', 'pending-resolve', { pendingId: chooser.id, answer: { choice: 'select', files: ['/tmp/report.pdf'] } });
-    expect(native.sendCommand).toHaveBeenCalledWith('DOM.setFileInputFiles', { files: ['/tmp/report.pdf'], backendNodeId: 42 }, undefined);
-
     native.emit('message', {}, 'Page.javascriptDialogOpening', { type: 'prompt', message: 'Name?', defaultPrompt: 'me', url: 'https://upload.example/' }, '');
     const [dialog] = backend.pendingFor('mcp:s');
     expect(dialog).toMatchObject({ kind: 'js_dialog', choices: ['accept', 'dismiss'], fields: { text: { type: 'string' } }, detail: { message: 'Name?', defaultPrompt: 'me' } });
@@ -207,11 +198,148 @@ describe('pending browser decisions', () => {
     expect(backend.pendingFor('mcp:s')).toHaveLength(1);
     native.emit('message', {}, 'Page.javascriptDialogClosed', { result: true }, '');
     expect(backend.pendingFor('mcp:s')).toEqual([]);
+  });
+});
 
-    native.emit('message', {}, 'Page.fileChooserOpened', { mode: 'selectMultiple', backendNodeId: 7 }, '');
-    expect(backend.pendingFor('mcp:s')).toHaveLength(1);
-    backend.registry.release('mcp:s', x.id);
+describe('file choosers', () => {
+  /** A page whose debugger knows three file inputs: 42 (video/*), 7 (multiple), 9 (webkitdirectory). */
+  async function upload(options: { waitMs?: number } = {}) {
+    const backend = new ElectronBackend({
+      profile: scope => sessions[scope.profileId as 'home' | 'work'],
+      createPage: async () => { throw new Error('not used'); },
+      pageModuleSource: '',
+      fileChooserWaitMs: options.waitMs ?? 60_000,
+    });
+    const wc = contents(sessions.home, 'https://upload.example/');
+    const id = backend.register({ scope: home, url: 'https://upload.example/', title: 'Upload', contents: wc, close: async () => {} });
+    backend.bindSession('mcp:s', home);
+    await backend.registry.acquire('mcp:s', id);
+    const native = wc.debugger;
+    const attributes: Record<number, string[]> = { 42: ['type', 'file', 'accept', 'video/*'], 7: ['type', 'file', 'multiple', ''], 9: ['type', 'file', 'webkitdirectory', ''] };
+    native.sendCommand.mockImplementation(async (method: string, params?: any) => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'root' } } };
+      if (method === 'DOM.describeNode') { if (!attributes[params.backendNodeId]) throw new Error('No node with given id found'); return { node: { attributes: attributes[params.backendNodeId] } }; }
+      if (method === 'DOM.resolveNode') return { object: { objectId: `node-${params.backendNodeId}` } };
+      if (method === 'Runtime.callFunctionOn') return { result: { value: true } };
+      return {};
+    });
+    const run = (action: string, params: Record<string, unknown> = {}) => backend.command(action as never, { session: 'mcp:s', page: id, ...params });
+    const intercepts = () => native.sendCommand.mock.calls.filter(([method]) => method === 'Page.setInterceptFileChooserDialog').map(([, params, session]) => [(params as { enabled: boolean }).enabled, session]);
+    const opened = (backendNodeId: number, mode = 'selectSingle', more: Record<string, unknown> = {}) => native.emit('message', {}, 'Page.fileChooserOpened', { frameId: 'root', mode, backendNodeId, ...more }, '');
+    const nativeOpens = () => native.sendCommand.mock.calls.filter(([method]) => method === 'Runtime.callFunctionOn').map(([, params]) => params);
+    const settle = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); await new Promise(resolve => setImmediate(resolve)); };
+    return { backend, id, native, run, intercepts, opened, nativeOpens, settle };
+  }
+
+  it('intercepts only while the agent acts on the page: your own clicks get the OS file dialog', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { native, run, intercepts } = await upload();
+      await run('dialog', { dialogOp: 'get' });
+      // Attached (the agent holds the tab), but not acting: nothing intercepted.
+      expect(intercepts()).toEqual([]);
+      await run('cdp', { cdpMethod: 'Input.dispatchMouseEvent', cdpParams: { type: 'mouseReleased' } });
+      expect(intercepts()).toEqual([[true, undefined]]);
+      // An out-of-process frame attached during the turn asks its own target.
+      native.emit('message', {}, 'Target.attachedToTarget', { targetInfo: { targetId: 'oopif' }, sessionId: 'S1' }, '');
+      expect(intercepts()).toEqual([[true, undefined], [true, 'S1']]);
+      // Within the grace period a next action keeps it on, without toggling.
+      await vi.advanceTimersByTimeAsync(500);
+      await run('cdp', { cdpMethod: 'Runtime.evaluate', cdpParams: { expression: '1' } });
+      expect(intercepts()).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(intercepts()).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(intercepts()).toEqual([[true, undefined], [true, 'S1'], [false, undefined], [false, 'S1']]);
+      // A frame attached while the agent is idle is left alone.
+      native.emit('message', {}, 'Target.attachedToTarget', { targetInfo: { targetId: 'oopif2' }, sessionId: 'S2' }, '');
+      expect(intercepts()).toHaveLength(4);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('makes a chooser the agent opened one pending item with what the input accepts, answered with files', async () => {
+    const { backend, native, run, opened, settle } = await upload();
+    await run('act', { act: { kind: 'click' } }).catch(() => {});
+    opened(42); await settle();
+    const [chooser] = backend.pendingFor('mcp:s');
+    expect(chooser).toMatchObject({ kind: 'file_chooser', title: 'The page asks for a file (accepts video/*)', detail: { mode: 'selectSingle', accept: 'video/*' }, choices: ['select', 'cancel', 'user'], fields: { files: { type: 'string[]' } } });
+    await expect(run('pending-resolve', { pendingId: chooser.id, answer: { choice: 'select', files: ['relative.mp4'] } })).rejects.toMatchObject({ code: 'invalid_args' });
+    await expect(run('pending-resolve', { pendingId: chooser.id, answer: { choice: 'select', files: ['/a.mp4', '/b.mp4'] } })).rejects.toMatchObject({ code: 'invalid_args' });
+    await run('pending-resolve', { pendingId: chooser.id, answer: { choice: 'select', files: ['/tmp/clip.mp4'] } });
+    expect(native.sendCommand).toHaveBeenCalledWith('DOM.setFileInputFiles', { files: ['/tmp/clip.mp4'], backendNodeId: 42 }, undefined);
     expect(backend.pendingFor('mcp:s')).toEqual([]);
+
+    opened(7, 'selectMultiple'); await settle();
+    expect(backend.pendingFor('mcp:s')).toEqual([expect.objectContaining({ title: 'The page asks for files', detail: { mode: 'selectMultiple' } })]);
+    opened(9); await settle();
+    // One chooser per tab: the newer replaces the older; a directory input says so.
+    expect(backend.pendingFor('mcp:s')).toEqual([expect.objectContaining({ title: 'The page asks for a folder', detail: { mode: 'selectFolder' } })]);
+    const [folder] = backend.pendingFor('mcp:s');
+    await expect(run('pending-resolve', { pendingId: folder.id, answer: { choice: 'select', files: ['/a', '/b'] } })).rejects.toMatchObject({ code: 'invalid_args', message: 'This input takes one folder' });
+    await run('pending-resolve', { pendingId: folder.id, answer: { choice: 'cancel' } });
+    expect(backend.pendingFor('mcp:s')).toEqual([]);
+    // A showOpenFilePicker() chooser has no input to answer: nothing pending. Nor one whose input is already gone.
+    native.emit('message', {}, 'Page.fileChooserOpened', { frameId: 'root', mode: 'selectSingle' }, '');
+    opened(1234); await settle();
+    expect(backend.pendingFor('mcp:s')).toEqual([]);
+  });
+
+  it('drops a waiting chooser when its document goes: navigation, its frame detached, its target gone, the tab let go', async () => {
+    const { backend, id, native, run, opened, settle } = await upload();
+    await run('dialog', { dialogOp: 'get' });
+    const waiting = () => backend.pendingFor('mcp:s').length;
+    opened(42); await settle(); expect(waiting()).toBe(1);
+    native.emit('message', {}, 'Page.frameNavigated', { frame: { id: 'child', parentId: 'root' } }, '');
+    expect(waiting()).toBe(1);
+    native.emit('message', {}, 'Page.frameNavigated', { frame: { id: 'root' } }, '');
+    expect(waiting()).toBe(0);
+
+    native.emit('message', {}, 'Page.fileChooserOpened', { frameId: 'child', mode: 'selectSingle', backendNodeId: 42 }, '');
+    await settle(); expect(waiting()).toBe(1);
+    native.emit('message', {}, 'Page.frameDetached', { frameId: 'child' }, '');
+    expect(waiting()).toBe(0);
+
+    native.emit('message', {}, 'Page.fileChooserOpened', { frameId: 'oopif', mode: 'selectSingle', backendNodeId: 42 }, 'S1');
+    await settle(); expect(waiting()).toBe(1);
+    native.emit('message', {}, 'Target.detachedFromTarget', { sessionId: 'S1' }, '');
+    expect(waiting()).toBe(0);
+
+    opened(42); await settle(); expect(waiting()).toBe(1);
+    backend.registry.release('mcp:s', id);
+    expect(backend.pendingFor('mcp:s')).toEqual([]);
+    expect(backend.pending.list(home, () => true)).toEqual([]);
+  });
+
+  it('opens the input in the OS file dialog for the user when asked to, or when the agent leaves it unanswered', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { backend, run, opened, nativeOpens, settle, intercepts } = await upload({ waitMs: 30_000 });
+      await run('cdp', { cdpMethod: 'Input.dispatchMouseEvent', cdpParams: { type: 'mouseReleased' } });
+      opened(42); await settle();
+      const [chooser] = backend.pendingFor('mcp:s');
+      // Still the agent's turn (grace): opening it now would only be intercepted again; it waits for the turn to end.
+      await run('pending-resolve', { pendingId: chooser.id, answer: { choice: 'user' } });
+      expect(backend.pendingFor('mcp:s')).toEqual([]);
+      expect(nativeOpens()).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1000); await settle();
+      expect(intercepts().at(-1)).toEqual([false, undefined]);
+      expect(nativeOpens()).toEqual([expect.objectContaining({ objectId: 'node-42', userGesture: true })]);
+
+      // Unanswered: after the wait it is the user's.
+      opened(7, 'selectMultiple'); await settle();
+      expect(backend.pendingFor('mcp:s')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(backend.pendingFor('mcp:s')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1); await settle();
+      expect(backend.pendingFor('mcp:s')).toEqual([]);
+      expect(nativeOpens()).toEqual([expect.objectContaining({ objectId: 'node-42' }), expect.objectContaining({ objectId: 'node-7', userGesture: true })]);
+
+      // Answered in time: the timer does nothing later.
+      opened(42); await settle();
+      await run('pending-resolve', { pendingId: backend.pendingFor('mcp:s')[0].id, answer: { choice: 'cancel' } });
+      await vi.advanceTimersByTimeAsync(60_000); await settle();
+      expect(nativeOpens()).toHaveLength(2);
+    } finally { vi.useRealTimers(); }
   });
 });
 

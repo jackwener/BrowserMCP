@@ -62,7 +62,7 @@ try {
   assert.equal((await b.js('await browser.chrome.call("tabs.query", [{}])')).length, 0);
   await a.js(`await tab.evaluate("fetch('/api').then(r=>r.json())")`);
   const network = await a.js('await tab.network.read({limit:100})');
-  // Browser decisions: a file chooser opened by a custom button becomes a pending item answered from js; the OS dialog never opens.
+  // Browser decisions: a file chooser the agent's click opens on a custom button becomes a pending item answered from js.
   const raw = async code => JSON.parse((await a.client.callTool({ name: 'js', arguments: { code } })).content[0].text);
   await a.js(`let up = await browser.tabs.new(${JSON.stringify(url + 'upload')}); up.id`);
   const clicked = await raw('await up.act({action:"click",target:{role:"button",name:"Upload"}})');

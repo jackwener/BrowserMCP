@@ -261,7 +261,7 @@ methods: {
 
 `browser.chrome.describe('*')` lists the built-in and host methods with their arguments. A name that shadows a built-in method is rejected; host errors reach the agent as `chrome_api_error`.
 
-**Pending decisions.** Anything the browser waits on a decision for is one queue, answered by id. BrowserMCP raises page-level items itself: JavaScript dialogs, and file choosers (the OS file dialog never opens while an agent holds a page). The host pushes browser-level ones:
+**Pending decisions.** Anything the browser waits on a decision for is one queue, answered by id. BrowserMCP raises page-level items itself: JavaScript dialogs, and file choosers the page opens while the agent acts on it (`act`, `exec`, `cdp`, and `FILE_CHOOSER_GRACE_MS` after; the user's own clicks always get the OS file dialog). One chooser per page: a newer one replaces it, it is dropped when its document goes, and unanswered for `fileChooserWaitMs` (default 30 s) — or answered `user` — the input's own chooser opens in the OS file dialog. The host pushes browser-level ones:
 
 ```ts
 const id = browser.addPending(scope, {

@@ -12,9 +12,23 @@ import { adoptClosedShadowRoots } from '../shared/closed-shadow.js';
 export interface DriverPrompts {
   /** A JavaScript dialog opened (info) or closed (null). sessionId is the frame target that raised it, absent for the page itself. */
   dialog?(info: DialogInfo | null, sessionId?: string): void;
-  /** A file input asked for files; the OS file dialog was suppressed. */
-  fileChooser?(chooser: { mode: 'selectSingle' | 'selectMultiple'; backendNodeId: number; frameId?: string; sessionId?: string }): void;
+  /** A file input asked for files while the agent was acting on the page (agentTurn); the OS file dialog was not shown. */
+  fileChooser?(chooser: FileChooser): void;
+  /**
+   * A document went away: a frame navigated (frameId) or detached, or an out-of-process frame's target
+   * (sessionId) did. A frame without a parent and without a session is the page's own main frame.
+   */
+  documentGone?(gone: { frameId?: string; sessionId?: string; main: boolean }): void;
 }
+
+/** A file input's chooser the agent intercepted. A directory input (webkitdirectory) reports mode selectSingle. */
+export interface FileChooser { mode: 'selectSingle' | 'selectMultiple'; backendNodeId: number; frameId?: string; sessionId?: string }
+
+/**
+ * How long file choosers stay intercepted after the agent's last action on the page: a page that opens
+ * its chooser a moment after the click (a handler that awaits first) still hands it to the agent.
+ */
+export const FILE_CHOOSER_GRACE_MS = 1000;
 
 type Evaluation = { result: { value?: unknown; objectId?: string }; exceptionDetails?: { text?: string; exception?: { description?: string } } };
 
@@ -46,21 +60,38 @@ export class ElectronDriver {
   private dialogSession?: string;
   /** Commands in flight when a dialog opens: the page is frozen until it is answered, so they fail now instead of timing out. */
   private readonly dialogWaiters = new Set<(info: DialogInfo) => void>();
+  /**
+   * File choosers are the agent's only while it acts on the page (agentTurn, and FILE_CHOOSER_GRACE_MS
+   * after): your own clicks open the OS file dialog, as in any browser, even on a tab the agent holds.
+   * Interception also aborts a page's showOpenFilePicker(), one more reason it is never left on.
+   */
+  private agentTurns = 0;
+  private intercepting = false;
+  private releaseTimer?: ReturnType<typeof setTimeout>;
+  /** Choosers to open in the OS file dialog once the agent's turn is over (openNativeChooser). */
+  private nativeQueue: FileChooser[] = [];
+  interceptGraceMs = FILE_CHOOSER_GRACE_MS;
   private readonly onMessage = (_event: unknown, method: string, params: any, sessionId?: string) => {
     // A new document (or a frame gone) takes its isolated worlds with it.
     if (method === 'Page.frameNavigated' || method === 'Page.frameDetached') this.contexts.clear();
+    if (method === 'Page.frameNavigated') this.prompts.documentGone?.({ frameId: params.frame?.id, ...(sessionId && { sessionId }), main: !params.frame?.parentId && !sessionId });
+    if (method === 'Page.frameDetached') this.prompts.documentGone?.({ frameId: params.frameId, ...(sessionId && { sessionId }), main: false });
     if (method === 'Target.attachedToTarget') {
       this.targets.set(params.targetInfo.targetId, params.sessionId);
       // Its Page events say when its documents change; Runtime stays off there too.
       void this.send('Page.enable', {}, params.sessionId).catch(() => {});
       // A file input in an out-of-process frame (an extension's or another site's) asks its own target.
-      void this.send('Page.setInterceptFileChooserDialog', { enabled: true }, params.sessionId).catch(() => {});
+      if (this.intercepting) this.quiet('Page.setInterceptFileChooserDialog', { enabled: true }, params.sessionId);
       // Auto-attach is per target: without it here, a frame of another site inside this frame (any depth) would have
       // no session, and routing, evaluation and the secret scan could not reach it.
       void this.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, params.sessionId).catch(() => {});
       void this.send('Runtime.runIfWaitingForDebugger', {}, params.sessionId).catch(() => {});
     }
-    if (method === 'Target.detachedFromTarget') { for (const [id, session] of this.targets) if (session === params.sessionId) this.targets.delete(id); this.contexts.clear(); }
+    if (method === 'Target.detachedFromTarget') {
+      for (const [id, session] of this.targets) if (session === params.sessionId) this.targets.delete(id);
+      this.contexts.clear();
+      this.prompts.documentGone?.({ sessionId: params.sessionId, main: false });
+    }
     if (method.startsWith('Network.') && !sessionId) this.inflight.note(method, params);
     if (method === 'Network.requestWillBeSent') {
       const request = params.request;
@@ -104,7 +135,7 @@ export class ElectronDriver {
       this.prompts.fileChooser?.({ mode: params.mode === 'selectMultiple' ? 'selectMultiple' : 'selectSingle', backendNodeId: params.backendNodeId, ...(params.frameId && { frameId: params.frameId }), ...(sessionId && { sessionId }) });
     }
   };
-  private readonly onDetach = () => { this.debuggerApi.removeListener('message', this.onMessage); this.debuggerApi.removeListener('detach', this.onDetach); this.attached = false; this.initialization = undefined; this.contexts.clear(); this.targets.clear(); };
+  private readonly onDetach = () => { this.debuggerApi.removeListener('message', this.onMessage); this.debuggerApi.removeListener('detach', this.onDetach); this.attached = false; this.initialization = undefined; this.intercepting = false; this.contexts.clear(); this.targets.clear(); };
 
   private readonly debuggerApi: WebContents['debugger'];
   constructor(readonly contents: WebContents, private readonly pageModule: string = readFileSync(new URL('./page.js', import.meta.url), 'utf8'), private readonly prompts: DriverPrompts = {}) {
@@ -127,11 +158,70 @@ export class ElectronDriver {
     try {
       await this.send('Page.enable');
       await this.send('Network.enable');
-      // File inputs never open the OS file dialog while the agent holds the page: the chooser becomes a pending item answered with paths.
-      // Not fatal: without it the page still works and the OS dialog opens as before.
-      await this.send('Page.setInterceptFileChooserDialog', { enabled: true }).catch(() => {});
       await this.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
     } catch (error) { this.dispose(); throw error; }
+  }
+  /**
+   * Run one agent command on the page with file choosers intercepted: a chooser the page opens meanwhile
+   * (or within interceptGraceMs after the last command ends) becomes a pending item instead of the OS dialog.
+   */
+  async agentTurn<T>(run: () => Promise<T>): Promise<T> {
+    this.agentTurns++;
+    clearTimeout(this.releaseTimer); this.releaseTimer = undefined;
+    try {
+      await this.ready();
+      await this.setIntercept(true);
+      return await run();
+    } finally {
+      if (--this.agentTurns === 0 && !this.disposed) {
+        this.releaseTimer = setTimeout(() => { this.releaseTimer = undefined; if (!this.agentTurns) void this.setIntercept(false); }, this.interceptGraceMs);
+      }
+    }
+  }
+  /** Whether file choosers go to the agent right now. */
+  get interceptsFileChoosers(): boolean { return this.intercepting; }
+  private async setIntercept(on: boolean): Promise<void> {
+    if (this.intercepting === on || this.disposed || !this.attached) return;
+    this.intercepting = on;
+    // Every target of the page: a file input in an out-of-process frame asks its own. Not fatal: without it
+    // the chooser simply opens the OS dialog. Sent past the dialog guard: the browser side answers while a dialog is open.
+    await Promise.all([undefined, ...new Set(this.targets.values())].map(session => this.quietly('Page.setInterceptFileChooserDialog', { enabled: on }, session)));
+    if (!on && !this.intercepting) for (const chooser of this.nativeQueue.splice(0)) void this.openNativeChooser(chooser);
+  }
+  private quiet(method: string, params: Record<string, unknown>, sessionId?: string): void { void this.quietly(method, params, sessionId); }
+  private async quietly(method: string, params: Record<string, unknown>, sessionId?: string): Promise<void> {
+    if (this.disposed || this.contents.isDestroyed() || !this.attached) return;
+    try { await this.debuggerApi.sendCommand(method, params, sessionId || undefined); } catch { /* target gone */ }
+  }
+  /** The input behind an intercepted chooser: what it accepts, whether it takes several files or a directory. Null when it is gone. */
+  async describeFileInput(chooser: FileChooser): Promise<{ accept?: string; multiple: boolean; directory: boolean } | null> {
+    try {
+      const { node } = await this.send('DOM.describeNode', { backendNodeId: chooser.backendNodeId }, chooser.sessionId, 5000);
+      const attributes: string[] = node?.attributes ?? [];
+      const attribute = (name: string) => { const at = attributes.findIndex((value, index) => index % 2 === 0 && value.toLowerCase() === name); return at < 0 ? undefined : attributes[at + 1]; };
+      const accept = attribute('accept')?.trim();
+      return { ...(accept && { accept }), multiple: chooser.mode === 'selectMultiple', directory: attribute('webkitdirectory') !== undefined };
+    } catch { return null; }
+  }
+  /**
+   * Open the input's own chooser in the OS file dialog, for you to answer: what the page asked for (accept,
+   * multiple, directory), its change or cancel event as usual. While the agent is acting on the page, it waits
+   * for the turn to end (an intercepted chooser would come straight back). False when the input is gone.
+   */
+  async openNativeChooser(chooser: FileChooser): Promise<boolean> {
+    if (this.disposed || this.contents.isDestroyed()) return false;
+    if (this.intercepting || this.agentTurns) { this.nativeQueue.push(chooser); return true; }
+    let objectId: string | undefined;
+    try {
+      ({ object: { objectId } } = await this.send('DOM.resolveNode', { backendNodeId: chooser.backendNodeId }, chooser.sessionId, 5000));
+      // userGesture: a file input opens its chooser only with the user activation the click had.
+      const opened = await this.send('Runtime.callFunctionOn', {
+        objectId, returnByValue: true, userGesture: true,
+        functionDeclaration: 'function () { if (!this.isConnected || this.disabled) return false; try { this.showPicker(); } catch { this.click(); } return true; }',
+      }, chooser.sessionId, 5000);
+      return opened?.result?.value === true;
+    } catch { return false; }
+    finally { if (objectId) await this.send('Runtime.releaseObject', { objectId }, chooser.sessionId).catch(() => {}); }
   }
   async send(method: string, params: Record<string, unknown> = {}, sessionId?: string, timeoutMs = 15000): Promise<any> {
     if (this.disposed || this.contents.isDestroyed() || !this.attached) throw new ActionError('stale_page', 'Debugger target is unavailable');
@@ -321,6 +411,7 @@ export class ElectronDriver {
   dispose(detach = true): void {
     if (this.disposed) return;
     this.disposed = true;
+    clearTimeout(this.releaseTimer); this.releaseTimer = undefined; this.nativeQueue = [];
     this.debuggerApi.removeListener('message', this.onMessage);
     this.debuggerApi.removeListener('detach', this.onDetach);
     if (detach && this.attached && !this.contents.isDestroyed() && this.debuggerApi.isAttached()) this.debuggerApi.detach();

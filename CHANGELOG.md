@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- fix(embedded): file choosers are intercepted only while the agent acts on the page (`act`, `exec`, `cdp`, and 1 s after); before, any tab an agent had touched swallowed the user's own clicks on upload buttons (no OS file dialog) and aborted `showOpenFilePicker()`, and each click left a `file_chooser` pending item behind
+- feat(embedded): a pending file chooser is one per page (a newer one replaces it), dropped when its frame or page navigates or closes, opens in the OS file dialog for the user when unanswered for `fileChooserWaitMs` (default 30 s) or answered `{ choice: 'user' }`; its detail says `selectFolder` for a directory input and the input's `accept`
+
 ## 0.0.44-embedded.6 — 2026-12-02
 
 - feat(embedded): remote sessions, `createSession(scope, { caller: 'remote' })`: every tool, with `js` cells and the adapters it runs in a sandboxed renderer (no Node, no network) and a web-pages-only policy at the backend command boundary (no cookies, browser APIs, downloads, uploads, local or extension tabs; pending items limited to dialogs and HTTP logins). `isIsolate(contents)` and `isRemoteHeld(contents)` for host hooks; `remote.memoryLimitMb` caps a sandbox

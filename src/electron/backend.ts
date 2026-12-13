@@ -4,7 +4,7 @@ import type { BrowserBackend } from '../backends/backend.js';
 import type { PageOptions } from '../backends/managed-page.js';
 import type { BrowserEvent, BrowserFeature, Command } from '../protocol.js';
 import { createExtensionPage } from '../backends/extension-page.js';
-import { ElectronDriver } from './driver.js';
+import { ElectronDriver, type FileChooser } from './driver.js';
 import { ElectronChrome, type HostMethod } from './chrome.js';
 import { PendingQueue, type PendingInput, type PendingAnswer, type PendingItem } from './pending.js';
 import { ElectronStreams } from './streams.js';
@@ -25,7 +25,15 @@ export interface ElectronBackendOptions {
   pageModuleSource?: string;
   /** Browser capabilities beyond pages (extensions, downloads, bookmarks, spaces...), called as browser.chrome.call(name, args). See HostMethod. */
   methods?: Record<string, HostMethod>;
+  /** How long a file chooser waits for the agent before it opens in the OS file dialog for the user (FILE_CHOOSER_WAIT_MS). */
+  fileChooserWaitMs?: number;
 }
+
+/**
+ * How long an intercepted file chooser waits for the agent's answer. Unanswered by then, the agent isn't
+ * handling it (or is waiting on you): the input's chooser opens in the OS file dialog for you to answer.
+ */
+export const FILE_CHOOSER_WAIT_MS = 30_000;
 
 /** Lives in Electron main; the host supplies registered pages and MCP transports. */
 export class ElectronBackend implements BrowserBackend {
@@ -44,6 +52,10 @@ export class ElectronBackend implements BrowserBackend {
   readonly pending: PendingQueue;
   /** Pending items a page driver raised (dialog, file chooser), dropped with the driver. */
   private readonly driverPending = new Map<string, Set<string>>();
+  /** A page's file chooser waiting for the agent: at most one per page (a tab shows one chooser at a time). */
+  private readonly choosers = new Map<string, { id: string; chooser: FileChooser; timer: ReturnType<typeof setTimeout> }>();
+  /** Choosers each page opened so far: of two in quick succession, only the newer becomes pending. */
+  private readonly chooserCount = new Map<string, number>();
 
   constructor(private readonly options: ElectronBackendOptions) {
     this.pending = new PendingQueue(page => this.registry.find(page)?.tabId);
@@ -128,6 +140,47 @@ export class ElectronBackend implements BrowserBackend {
   private dropDriverPending(page: string): void {
     for (const id of this.driverPending.get(page) ?? []) this.pending.remove(id);
     this.driverPending.delete(page);
+    this.dropChooser(page); this.chooserCount.delete(page);
+  }
+  /** The page's waiting file chooser goes away (answered, superseded, its document gone); its pending item with it. */
+  private dropChooser(page: string, only?: string): FileChooser | undefined {
+    const waiting = this.choosers.get(page);
+    if (!waiting || (only && waiting.id !== only)) return undefined;
+    clearTimeout(waiting.timer); this.choosers.delete(page);
+    this.pending.remove(waiting.id); this.driverPending.get(page)?.delete(waiting.id);
+    return waiting.chooser;
+  }
+  private async fileChooser(page: ReadyPage, driver: ElectronDriver, chooser: FileChooser): Promise<void> {
+    // The page asked again (a second click): the newer chooser is the one it waits on.
+    const count = (this.chooserCount.get(page.id) ?? 0) + 1;
+    this.chooserCount.set(page.id, count);
+    this.dropChooser(page.id);
+    const input = await driver.describeFileInput(chooser);
+    if (!input || this.drivers.get(page.id) !== driver || this.chooserCount.get(page.id) !== count) return;
+    const multiple = input.multiple && !input.directory;
+    const what = input.directory ? 'a folder' : multiple ? 'files' : 'a file';
+    const id = this.pending.add(page.scope, {
+      kind: 'file_chooser', page: page.id,
+      title: `The page asks for ${what}${input.accept ? ` (accepts ${input.accept})` : ''}`,
+      detail: { mode: input.directory ? 'selectFolder' : chooser.mode, ...(input.accept && { accept: input.accept }) },
+      choices: ['select', 'cancel', 'user'],
+      fields: { files: { type: 'string[]', description: `Absolute local paths${input.directory ? ' (one folder)' : multiple ? '' : ' (one file)'}; required with choice "select". Choice "user" opens the OS file dialog for the user to pick; "cancel" leaves the input empty.` } },
+    }, async answer => {
+      if (answer.choice === 'user') {
+        if (!await driver.openNativeChooser(chooser)) throw new ActionError('stale_element', 'The file input is gone; the page no longer waits on this chooser');
+      } else if (answer.choice !== 'cancel') {
+        const files = answer.files as string[] | undefined;
+        if (!files?.length) throw new ActionError('invalid_args', 'choice "select" needs files: ["/absolute/path"]');
+        if (!multiple && files.length > 1) throw new ActionError('invalid_args', input.directory ? 'This input takes one folder' : 'This file input takes one file');
+        if (files.some(file => !file.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(file))) throw new ActionError('invalid_args', 'files must be absolute paths');
+        await driver.answerFileChooser(chooser, files);
+      }
+      this.dropChooser(page.id, id);
+    });
+    this.trackDriverPending(page.id, id);
+    // Unanswered in time, it is the user's: the input's own chooser opens in the OS file dialog.
+    const timer = setTimeout(() => { if (this.dropChooser(page.id, id)) void driver.openNativeChooser(chooser); }, this.options.fileChooserWaitMs ?? FILE_CHOOSER_WAIT_MS);
+    this.choosers.set(page.id, { id, chooser, timer });
   }
   private trackDriverPending(page: string, id: string): void {
     const ids = this.driverPending.get(page) ?? new Set<string>();
@@ -238,23 +291,10 @@ export class ElectronBackend implements BrowserBackend {
           }, answer => created.answerDialog(answer.choice === 'accept', prompt ? (answer.text as string | undefined) : undefined));
           this.trackDriverPending(page.id, dialogItem);
         },
-        fileChooser: chooser => {
-          const multiple = chooser.mode === 'selectMultiple';
-          const id = this.pending.add(page.scope, {
-            kind: 'file_chooser', page: page.id,
-            title: `The page asks for ${multiple ? 'files' : 'a file'}`,
-            detail: { mode: chooser.mode },
-            choices: ['select', 'cancel'],
-            fields: { files: { type: 'string[]', description: `Absolute local paths${multiple ? '' : ' (one file)'}; required with choice "select".` } },
-          }, async answer => {
-            if (answer.choice === 'cancel') return;
-            const files = answer.files as string[] | undefined;
-            if (!files?.length) throw new ActionError('invalid_args', 'choice "select" needs files: ["/absolute/path"]');
-            if (!multiple && files.length > 1) throw new ActionError('invalid_args', 'This file input takes one file');
-            if (files.some(file => !file.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(file))) throw new ActionError('invalid_args', 'files must be absolute paths');
-            await created.answerFileChooser(chooser, files);
-          });
-          this.trackDriverPending(page.id, id);
+        fileChooser: chooser => { void this.fileChooser(page, created, chooser); },
+        documentGone: gone => {
+          const waiting = this.choosers.get(page.id);
+          if (waiting && (gone.main || (gone.frameId !== undefined && gone.frameId === waiting.chooser.frameId) || (gone.frameId === undefined && gone.sessionId !== undefined && gone.sessionId === waiting.chooser.sessionId))) this.dropChooser(page.id);
         },
       });
       driver = created;
@@ -375,16 +415,19 @@ export class ElectronBackend implements BrowserBackend {
     if (action === 'navigate') { await page.contents.loadURL(params.url!); return result(null); }
     if (action === 'secrets') return result(await driver.secretValues(params.timeoutMs));
     if (action === 'exec') {
-      if (params.world === 'engine') {
-        const route = await driver.route(params.frame);
-        // Page-module reads (observe, find, read, expect) see controls inside closed shadow roots once they are adopted.
-        await driver.exposeClosedShadowRoots(route.frameId);
-        return result(await driver.evaluate(params.code!, await driver.engineContext(route.frameId), route.frameId, params.timeoutMs));
-      }
-      return result(await driver.evaluateMain(params.code!, params.frame, params.timeoutMs));
+      // Page code the agent runs can open a chooser (input.click()): it is the agent's, as its clicks' are.
+      return result(await driver.agentTurn(async () => {
+        if (params.world === 'engine') {
+          const route = await driver.route(params.frame);
+          // Page-module reads (observe, find, read, expect) see controls inside closed shadow roots once they are adopted.
+          await driver.exposeClosedShadowRoots(route.frameId);
+          return driver.evaluate(params.code!, await driver.engineContext(route.frameId), route.frameId, params.timeoutMs);
+        }
+        return driver.evaluateMain(params.code!, params.frame, params.timeoutMs);
+      }));
     }
     if (action === 'act') {
-      const { result: acted, error, opened } = await this.withOpened(session, page, () => driver.act(params.act!));
+      const { result: acted, error, opened } = await this.withOpened(session, page, () => driver.agentTurn(() => driver.act(params.act!)));
       if (error) {
         if (opened.length && error instanceof ActionError) throw new ActionError(error.code, error.message, error.hint, { ...error.data, openedTabs: opened });
         throw error;
@@ -394,7 +437,8 @@ export class ElectronBackend implements BrowserBackend {
     if (action === 'cdp') {
       const method = params.cdpMethod ?? '';
       if (/^(Target|Browser)\./.test(method)) throw new ActionError('capability_unavailable', 'Browser-wide CDP commands are outside this page authorization');
-      await driver.ready(); return result(await driver.send(method, params.cdpParams));
+      // Raw input (Input.dispatchMouseEvent) is the agent's too.
+      return result(await driver.agentTurn(() => driver.send(method, params.cdpParams)));
     }
     if (action === 'screenshot') {
       await driver.ready();
@@ -426,6 +470,7 @@ export class ElectronBackend implements BrowserBackend {
     for (const session of [...this.scopes.keys()]) await this.closeSession(session);
     this.available = false;
     for (const driver of this.drivers.values()) driver.dispose();
+    for (const page of [...this.choosers.keys()]) this.dropChooser(page);
     this.drivers.clear(); this.pending.clear(); this.driverPending.clear(); this.registry.dispose(); this.streams.dispose(); this.listeners.clear();
   }
 }
