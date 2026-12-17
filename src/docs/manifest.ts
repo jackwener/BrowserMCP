@@ -1,4 +1,3 @@
-import { EMBEDDED_DOCS, EMBEDDED_CALLER, EMBEDDED_NOTES } from './embedded.js';
 /**
  * Docs-as-interface. A documents manifest (Codex documents.json style) decides which markdown
  * is delivered as server `instructions` and which is attached to tool results on demand.
@@ -53,9 +52,7 @@ export function readDoc(name: string): string | null {
 
 export function readDocForContext(name: string, ctx: DocContext, member?: string): string | null {
   if (!listDocs(ctx).some((entry) => entry.name === name && entry.available)) return null;
-  const embedded = ctx.backend === 'electron' && name !== 'instructions' && EMBEDDED_DOCS[name];
-  let source = embedded || readDoc(name);
-  if (source && ctx.backend === 'electron' && name === 'instructions') source = `${source.trim()}\n\n${EMBEDDED_NOTES.replace('{{caller}}', EMBEDDED_CALLER[ctx.caller ?? 'local'])}`;
+  const source = readDoc(name);
   if (!source || name !== 'api-reference' || !member) return source;
   return apiMember(member);
 }
