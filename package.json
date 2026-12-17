@@ -1,6 +1,6 @@
 {
   "name": "@jackwener/browsermcp",
-  "version": "0.0.44",
+  "version": "0.1.0",
   "description": "Chrome-backed MCP browser service with a Playwright-shaped agent API.",
   "repository": {
     "type": "git",

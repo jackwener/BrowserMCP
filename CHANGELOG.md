@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 — 2026-12-18
 
 - breaking: the agent API is Playwright's. Four MCP tools replace all others: `browser_run_code` (JavaScript with `page`, `context` and `expect` as in Playwright, plus `user`, `session`, `pending`, `chrome`, `webmcp`), `browser_snapshot`, `browser_tabs` (list, new, select/borrow, close, release, finish) and `browser_docs`. Playwright members this runtime lacks fail with `not_supported` and name the alternative; misspelt members suggest the closest one. `browser`, `helper`, `agent`, `nodeRepl` and the `js`, `js_reset`, `tab_*`, `tabs_*`, `claim_tab`, `open_tab`, `navigate_tab`, `close_tab`, `release_tab`, `session_finish`, `docs_get`, `doctor` tools are gone
 - breaking: snapshots are Playwright AI snapshots with short refs (`[ref=e12]`, `page.getByRef('e12')`), child frames inline; refs never repeat within a tab, so a ref from an earlier page is reported stale instead of hitting another element
