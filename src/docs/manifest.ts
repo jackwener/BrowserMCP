@@ -1,3 +1,4 @@
+import { EMBEDDED_DOCS, EMBEDDED_CALLER, EMBEDDED_NOTES } from './embedded.js';
 /**
  * Docs-as-interface, in three layers, each written once:
  * - `included`: the server instructions, always in context, so kept to what every call needs (well under the
@@ -56,7 +57,11 @@ export function readDoc(name: string): string | null {
 
 export function readDocForContext(name: string, ctx: DocContext, member?: string): string | null {
   if (!listDocs(ctx).some((entry) => entry.name === name && entry.available)) return null;
-  const source = readDoc(name);
+  const electron = ctx.backend === 'electron';
+  let source = (electron && EMBEDDED_DOCS[name]) || readDoc(name);
+  // A remote caller's limits matter on the first call, so they go in the instructions; the rest of the embedded browser in the guide.
+  if (source && electron && name === 'instructions' && ctx.caller === 'remote') source = `${source.trim()}\n\n${EMBEDDED_CALLER.remote}`;
+  if (source && electron && name === 'guide') source = `${source.trim()}\n\n${EMBEDDED_NOTES.replace('{{caller}}', ctx.caller === 'remote' ? '' : EMBEDDED_CALLER.local).trim()}`;
   if (!source || name !== 'api-reference' || !member) return source;
   return apiMember(member);
 }
