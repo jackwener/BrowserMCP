@@ -1,8 +1,22 @@
 # Changelog
 
-## Unreleased
+## 0.1.2-embedded.4 — 2026-12-23
 
 - fix: each of several parallel calls reports its own page. Before a session's first `browser_run_code`, parallel `browser_tabs` calls did not take turns, so two `select`s both answered with the last one's page; reads did not hold later calls back; and `browser_run_code` read its page section after its turn. All calls about the session's pages now take turns from the first one, and what a call reports is read inside its turn
+
+## 0.1.2-embedded.3 — 2026-12-23
+
+- feat: embed Electron browser MCP with host-owned logical tabs
+- feat: a snapshot ref finds its element again after a re-render (unique role and name)
+- docs: client call limits in comments
+- fix: bounded turns for parallel calls; error hints in the current API; say when an error repeats
+- fix: read tool arguments as models send them; parallel tool calls take turns
+- feat: name the missing await; read bulk rows from the page's JSON API
+- feat: browser_docs calls are not work: usesBrowser(tool) for status and hosts
+- feat: status counts every client's sessions: busySessions, claimedTabs; UserTab.pinned
+
+## 0.1.2-embedded.2 — 2026-12-21
+
 - fix: tool arguments are read as models send them. Every tool's input first drops optional fields sent as `null` (or `""` for a non-string), reads numbers and booleans sent as text (`"0"`, `"false"`), arrays and objects sent as JSON text, and enum values in another case or with spaces; only then is it validated. Some models (DeepSeek among them) send `null` for every optional field, so `browser_tabs {action:"list", index:null, …}` failed validation. The schema clients see is unchanged
 - fix: tool calls made in parallel take turns instead of failing with `js_busy`: `browser_tabs` and `browser_snapshot` sent while `browser_run_code` runs wait for it, in the order they came, and see what it did. The wait is bounded below the time clients give a call (60 s by default in the MCP SDK): a tab list or snapshot waits at most 10 s, then answers anyway with a note that code is still running; other `browser_tabs` actions wait at most 30 s, then fail with `js_busy` and how to stop the code. Code sent while work from a stopped cell is still completing waits for it (up to 15 s) before `js_busy`, whose hint now names `browser_docs {topic:"status"}` (was a `doctor` tool that no longer exists)
 - fix: error hints use the current API. A native dialog's hint said "dialog get … then retry", and retrying the click that opened a confirm submits twice: it now says how to answer it (`pending.resolve`, or `page.on("dialog")` before the action) and not to repeat the action. Hints that named `tab.observe()`, `tab.read`, `tabs_list`, `browser.tabs.list()` or a `doctor` tool now name `browser_snapshot`, `page.ariaSnapshot()`, `browser_tabs` and `browser_docs {topic:"status"}`; a test keeps retired names out of error text
@@ -10,9 +24,19 @@
 - feat: the same `browser_run_code` error twice in a row says so: running it again will fail the same way; look at the page (browser_snapshot) and change the approach. Models, weaker ones especially, resend a failing call unchanged
 - feat: a promise from the API used as its value names the missing `await`: `page.requests().map(...)` fails with `missing_await` and the hint `(await page.requests(...)).map`, for every async method of page, frame, locator, context, `user` and `session` (was a bare "is not a function"). In the eval models wrote `page.requests().map` without `await` in most runs that read traffic
 - docs: many rows (long lists, feeds, search results) → check `page.requests()` first and page through the page's JSON API with `page.request` instead of scrolling; in the instructions and with an example in the guide. On a 600-row infinite list the eval went from 0/4 to 7/8 correct; scrolling stopped early and reported a partial list as complete
+
+## 0.1.2-embedded.1 — 2026-12-21
+
 - feat: `browser_docs {topic:"status"}` counts every client's sessions: `busySessions` (a call of a browser tool running, or JavaScript running or draining) next to `sessions` (every connection, idle or not), and `claimedTabs` (tabs some session holds; a count, never which or whose), so a client can tell idle MCP clients from one at work (Kaze GitHub #182/#185)
 - feat: `browser_docs` calls are not work: they never make a session busy. `usesBrowser(tool)` / `DOCS_ONLY_TOOLS` say so for hosts that show when an agent controls the browser
 - feat: user tabs carry an optional `pinned`; `browser_tabs` marks them `[pinned]`
+- feat(embedded): `registerPage`/`updatePage` take `pinned`; `user.tabs()` and `chrome` `tabs.query` report `pinned` and `tabs.query` filters on it, as Chrome's does
+- feat(embedded): `usesBrowser` / `DOCS_ONLY_TOOLS` are exported, so the host counts a session as controlling the browser by the same rule as status; status `claimedTabs` counts the pages every session owns, in every scope
+
+## 0.1.2-embedded.0 — 2026-12-18
+
+- carries 0.1.2 (the `browser` skill over the MCP Skills extension, short server instructions, cells that `return`, `$eval`/`$$eval`)
+- change(embedded): a remote session's limits are in the server instructions; the rest of what the embedded browser adds (pending decisions, the whole browser through chrome.call) is in the guide. Cells that `return` work in the remote sandbox too
 
 ## 0.1.2 — 2026-12-18
 
@@ -24,9 +48,21 @@
 - feat: `page.$eval` / `page.$$eval` (and on frames) work, as `locator(selector).first().evaluate` / `locator(selector).evaluateAll`
 - deps: MCP TypeScript SDK 2.6
 
+## 0.1.1-embedded.0 — 2026-12-18
+
+- carries 0.1.1 (`browser_docs` without a topic returns the quickstart)
+- fix(embedded): `page.requests()` right after `page.goto` was empty: a page's debugger attached on its first action after the navigation, so what the navigation loaded was never seen. Every navigation BrowserMCP starts (new pages, goto, reload/back/forward, chrome `tabs.update`/`tabs.reload`) now attaches first
+- fix(embedded): file choosers are intercepted only while the agent's code acts on the page (its clicks, typing, page evaluation and CDP calls, and 1 s after); before, any tab an agent had touched swallowed the user's own clicks on upload buttons (no OS file dialog) and aborted `showOpenFilePicker()`, and each click left a `file_chooser` pending item behind
+- feat(embedded): a pending file chooser is one per page (a newer one replaces it), dropped when its frame or page navigates or closes, opens in the OS file dialog for the user when unanswered for `fileChooserWaitMs` (default 30 s) or answered `{ choice: 'user' }`; its detail says `selectFolder` for a directory input and the input's `accept`
+
 ## 0.1.1 — 2026-12-18
 
 - fix: `browser_docs` without a topic returns the quickstart (the same text as the server instructions, for clients that do not show those to the model) before the topic list; it looked up a doc that did not exist and returned only the topics
+
+## 0.1.0-embedded.0 — 2026-12-18
+
+- breaking(embedded): carries 0.1.0's Playwright-shaped API and four tools (see 0.1.0 below); host methods registered with `browser.methods` are called as `chrome.call(name, args)`, pending items via `pending`
+- breaking(embedded): `createEmbeddedBrowser` no longer takes `sources` and no longer reads or writes `<dataDir>/adapters`; remote sessions run `browser_run_code` cells in their sandbox
 
 ## 0.1.0 — 2026-12-18
 
@@ -37,17 +73,80 @@
 - feat: the API reference is generated from Playwright's own type declarations and the implementation (`browser_docs {topic:"api", member:"Locator.click"}`)
 - feat: strict mode violations list every match with its ref; locators print and are named in errors as Playwright writes them
 - perf: a locator that matches nothing on a page that has stopped changing fails in about 2 s unless a timeout was given; back-to-back reads share one secret-field scan
+
+## 0.0.44-embedded.6 — 2026-12-02
+
+- feat(embedded): remote sessions, `createSession(scope, { caller: 'remote' })`: every tool, with `js` cells and the adapters it runs in a sandboxed renderer (no Node, no network) and a web-pages-only policy at the backend command boundary (no cookies, browser APIs, downloads, uploads, local or extension tabs; pending items limited to dialogs and HTTP logins). `isIsolate(contents)` and `isRemoteHeld(contents)` for host hooks; `remote.memoryLimitMb` caps a sandbox
 - feat: the js bridge's guest half (`js-guest.mjs`) runs in any JavaScript realm and runs adapter modules with a context bound to the call (`JsSession.invoke`); where cells run is pluggable (`createMcpServer(rt, id, { caller: 'remote', guest })`): a remote session's cells and adapters run in its guest, never in this process, and it cannot write adapters
 - refactor(adapters): built-in adapters use web APIs only (bilibili WBI md5 and b23.tv short links, X search cursors), enforced by a test, so they run in a sandbox without Node
+
+## 0.0.44-embedded.5 — 2026-12-01
+
+- fix(embedded): frames of another site nested inside a cross-origin frame (any depth) are attached: evaluate/act can route to them and their secret fields are scanned (was `No frame for given id found`)
 - feat: `Runtime.noteSecrets(values)` records secret values the browser observed outside any session (a form the user submitted); they are redacted everywhere for the life of the process
+- feat(embedded): `captureSecrets(session)` installs a frame preload that reports passwords the user submits (own tab, Enter in an agent tab, GET forms) so they are redacted from agent output too
+
+## 0.0.44-embedded.4 — 2026-12-01
+
 - fix: redacting already-redacted text leaves its markers intact (output filtered twice on the way out)
-- feat: backends with the `secrets` feature scan every frame of a page for secret field values, cross-origin iframes included; others keep the top-document scan
-- feat: `Runtime.addSecrets(values)` lets a host redact secrets it already knows (stored credentials) from every tool result, including values in frames the page scan cannot read
-- fix: release notes come from the leading Unreleased section, which the release consumes
+- feat(embedded): secret field values are read from every frame of a page, cross-origin iframes included (`secrets` backend command, a small scan per frame without the page engine)
+
+## 0.0.44-embedded.3 — 2026-12-01
+
+- fix: log notifications (`notifications/message`: runtime logs and browser events with their URLs) pass the same secret filter as tool results; URL-encoded secrets (a GET login form's query) are recognised
+- fix(embedded): `onAttention` events pass the same secret filter (their URL can carry a GET form's password)
+
+## 0.0.44-embedded.2 — 2026-12-01
+
 - fix: a secret read in a js call stays redacted when the same call submits, navigates or closes its page: every Tab operation records the page's secret field values before it runs
 - fix: redaction replaces all secrets in one pass, so a secret that appears inside the marker no longer corrupts it
 - feat: `Runtime.allSecrets()` returns every secret seen or registered, for host outputs that do not pass through a tool result
-- fix: log notifications (`notifications/message`: runtime logs and browser events with their URLs) pass the same secret filter as tool results; URL-encoded secrets (a GET login form's query) are recognised
+- fix(embedded): page errors keep their code through host calls (`selector_ambiguous`, not `host_callback_failed`)
+- feat(embedded): `redact(text)` applies the same rule and secrets (every session's plus `addSecrets`) to host outputs outside BrowserMCP; `redactText` is exported
+
+## 0.0.44-embedded.1 — 2026-12-01
+
+- feat: `Runtime.addSecrets(values)` lets a host redact secrets it already knows (stored credentials) from every tool result, including values in frames the page scan cannot read
+- fix: release notes come from the leading Unreleased section, which the release consumes
+- feat(embedded): `addSecrets(values)` on the embedded browser: stored credentials the host knows are redacted from every session's tool results (also in cross-origin frames); call the returned function to stop
+
+## 0.0.44-embedded.0 — 2026-12-01
+
+Embedded changes since 0.0.43-embedded.0 (shipped across 0.0.43-embedded.1–.5), on top of 0.0.44:
+
+- feat(embedded): `device_chooser` pending kind for the host's serial/HID/USB/Bluetooth device pickers (choices = device ids plus cancel)
+- fix(embedded): a JavaScript dialog ends the command waiting on the frozen page at once with `dialog_open` (dialog in `data`, answer via pending) instead of timing out, and later commands fail fast until it is answered
+- feat(embedded)!: one scope can span several profiles — pages keep their own Electron session (no `profile_mismatch`), `registerPage({ space })` labels where the user sees a tab (listed and searchable in `openTabs`), cookie calls take `tabId` (and `tab.cookies()` uses its tab's profile), `profile(scope, { sessionId })` is the default cookie store, and `createPage(scope, { sessionId })` says which session opens the tab
+- feat(embedded): extension popups/windows/panels, little windows and peeks are targets (`kind`, `extensionId`, `extensionName`, `opener`); `openTabs({ kind })`; targets an action opens are claimed and reported in `openedTabs`
+- feat(embedded): host browser methods through `browser.chrome.call` (`browser.methods`, `describe('*')`, `{ page }` results claimed, `ctx.setScope`)
+- feat(embedded): one queue of pending browser decisions — `addPending` / `removePending` / `getPending` for the host, `browser.pending.list/resolve` and a `pending` field in js results for agents; JavaScript dialogs and file choosers (OS file dialog suppressed) join it
+- feat(embedded): frame routing reaches iframes inside closed shadow roots (in-page extension menus); `tab.goto` accepts chrome-extension:// pages
+- feat(embedded): `connection.setScope(scope)` moves a live session to another workspace/profile; controlled tabs are released and stale handles fail with `scope_changed`
+
+## 0.0.43-embedded.5 — 2026-11-30
+
+- feat: embed Electron browser MCP with host-owned logical tabs
+- feat: point Playwright-style js calls to the matching Tab method
+
+## 0.0.43-embedded.4 — 2026-11-30
+
+- feat: embed Electron browser MCP with host-owned logical tabs
+- feat: point Playwright-style js calls to the matching Tab method
+
+## 0.0.43-embedded.3 — 2026-11-30
+
+- feat: embed Electron browser MCP with host-owned logical tabs
+- feat: point Playwright-style js calls to the matching Tab method
+
+## 0.0.43-embedded.2 — 2026-11-29
+
+- feat: embed Electron browser MCP with host-owned logical tabs
+- feat: point Playwright-style js calls to the matching Tab method
+
+## 0.0.43-embedded.1 — 2026-11-24
+
+- feat: embed Electron browser MCP with host-owned logical tabs
+- feat: point Playwright-style js calls to the matching Tab method
 
 ## 0.0.44 — 2026-12-01
 
@@ -55,10 +154,18 @@
 - feat: secret field values (passwords, one-time codes, card numbers) are redacted from every tool result, whatever code read them
 - feat: Playwright-style calls in js (`tab.click`, `tab.locator(...).click()`, `page.goto`, `waitForSelector` …) fail with a hint naming the Tab call that does the job
 
+## 0.0.43-embedded.0 — 2026-11-13
+
+- feat: embed Electron browser MCP with host-owned logical tabs
+
 ## 0.0.43 — 2026-11-13
 
 - feat: report tool errors and fallbacks with each js call
 - chore: add AX feedback issue form
+
+## 0.0.42-embedded.0 — 2026-11-12
+
+- feat: embed Electron browser MCP with host-owned logical tabs
 
 ## 0.0.42 — 2026-11-12
 
@@ -66,9 +173,17 @@
 - feat: report each js call's side effects, page issues and site commands
 - feat: point js syntax errors at the cell's line
 
+## 0.0.41-embedded.0 — 2026-11-12
+
+Align with stable 0.0.41. Share single-target name disambiguation across actions, DOM clicks, upload, targeted observe/read and expectations, with child-frame recovery hints.
+
 ## 0.0.41 — 2026-11-12
 
 Unify single-target name disambiguation across actions, DOM clicks, upload, targeted observation, reading, and expectations. Improve child-frame recovery hints, including frames inside shadow roots. Includes Chrome extension 0.0.29.
+
+## 0.0.40-embedded.0 — 2026-11-11
+
+Align with stable 0.0.40: content readiness, closed Shadow DOM support, improved action feedback and compact observations. Includes host-owned Electron tabs and lazy adapter loading.
 
 ## 0.0.40 — 2026-11-11
 
@@ -78,25 +193,75 @@ Unified stable and embedded 0.0.40 release line. Adds content readiness waiting,
 
 Improve browser Agent Experience: wait for page content after navigation, observe and act inside closed shadow roots, report action outcomes, return named ambiguity candidates, keep waiting for late targets, compact layout tables, hide closed details and transparent text, and expose empty fields and selection state. Includes Chrome extension 0.0.28 and updated release-gate coverage.
 
+## 0.0.39-embedded.0 — 2026-11-09
+
+Includes stable 0.0.38 manifest-based adapter indexing and lazy command loading, with validated metadata and live writable user adapters. Incorporates the Electron driver that avoids enabling the Runtime domain and resolves frame contexts on demand. Real Electron and installed ASAR smoke checks passed before release.
+
 ## 0.0.38 — 2026-11-09
 
 Index built-in adapters from a build-generated manifest without importing command modules at startup or during search. Load a command module on execution. Validate manifest metadata and preserve live indexing for writable user adapters. Build, targeted checks, real Electron and installed ASAR verification completed before release.
+
+## 0.0.38-embedded.0 — 2026-10-28
+
+Includes stable 0.0.37 Agent Experience improvements: compact viewport observations and semantic pagination, navigation readiness via expect, explicit evaluate timeout outcomes, bounded error details, API signatures for recovery, and close receipts. Retains built-in adapter defaults and application-owned custom adapters.
 
 ## 0.0.37 — 2026-10-28
 
 Improve Agent Experience across browser backends: compact viewport observations with explicit scope and semantic pagination; navigation readiness conditions shared with expect; explicit evaluation timeout outcomes and bounded error details; API signatures in unknown-method recovery; clear reading continuation and close receipts.
 
+## 0.0.37-embedded.1 — 2026-10-28
+
+Embedded adapters load from the packaged defaults and application-owned dataDir. MCP instructions expose loaded sites and the sites_search to site_run workflow. Activated custom adapters are immediately usable; externally edited adapters refresh on demand during command search. Clarify source overrides and packaging requirements.
+
+## 0.0.37-embedded.0 — 2026-10-28
+
+Load packaged site adapters by default in embedded applications while keeping custom adapters in application-owned dataDir. Surface loaded adapters and direct sites_search to site_run usage at agent initialization. Explicit sources replaces built-ins; sources: [] keeps application adapters only. Activated custom adapters are immediately available to existing sessions.
+
 ## 0.0.36 — 2026-10-28
 
 Make existing site adapters discoverable at agent initialization: show loaded sites and command counts, document direct sites_search to site_run invocation without enabling, and clarify application-owned adapter storage.
+
+## 0.0.36-embedded.0 — 2026-10-28
+
+Includes stable 0.0.35 shared typed browser commands and helpers. navigate_tab reuses existing pages; close_tab is available through MCP and session.api.helper. Retained page handles stay usable until session closure.
 
 ## 0.0.35 — 2026-10-28
 
 Add shared typed browser commands and session helpers, including navigate_tab and close_tab. Reuse existing tabs and preserve handoff handles. Protocol revision 5 requires extension 0.0.27 and a matching host.
 
+## 0.0.35-embedded.0 — 2026-10-22
+
+Includes stable 0.0.34 strict evaluation and lossless RPC contracts, shared tab discovery with scope/counts/pagination, and invalid-response detection. Fixes debugger cleanup after WebContents destruction. Verified with 31 tests, real Electron MCP flows and the installed npm package inside app.asar. openTabs now returns an envelope; read items.
+
 ## 0.0.34 — 2026-10-22
 
 Enforce strict evaluate options and lossless REPL call transport. Separate user data from internal RPC references. Return explicit tab discovery scope, counts and pagination using shared backend contracts. Reject malformed backend responses. Protocol revision 4 requires updating host and extension together; read openTabs results from items.
+
+## 0.0.34-embedded.3 — 2026-10-22
+
+Host-owned logical tabs, lazy page registration, active-tab selection, session lifecycle events, and retention controls. Includes session-bound adapters and automatic npm publishing through GitHub Actions OIDC.
+
+## 0.0.34-embedded.2 — 2026-10-22
+
+- Preserve logical tab identity, session ownership and retention across WebContents replacement.
+- Define host-owned create/load/close callbacks and explicit attach/detach lifecycle operations.
+- Report structured host failures with recoverable tab state; protect cleanup against invalid keep entries.
+- Add handle-based deliverable/handoff retention and safe local remote-method inspection.
+- Verify background duplicate claims, host failure recovery and installed ASAR execution.
+
+## 0.0.34-embedded.1 — 2026-10-21
+
+- Model host tabs independently of WebContents, with stable logical IDs, explicit active selection, metadata updates and lazy loading.
+- Expose typed host events and snapshots with public MCP session IDs; reserve ownership during loading and roll back or cancel failed/revoked claims.
+- Unify tab state across MCP and Chrome APIs, and default MCP version to the installed package version.
+- Migration: use registerPage handles and reported tabId values; tabId no longer equals webContents.id. Synchronize host selection with setActivePage(scope, handle).
+- Share runtime isolation, storage injection, package version resolution and release infrastructure with main.
+
+## 0.0.34-embedded.0 — 2026-10-21
+
+- Add the embedded Electron SDK with host-owned storage, profiles and page lifecycle.
+- Support MCP sessions, adapter creation and updates, Chrome API compatibility and CDP in embedded Chromium.
+- Import @jackwener/browsermcp/embedded without CLI setup or a Chrome extension.
 
 ## 0.0.33 — 2026-10-20
 
@@ -105,6 +270,7 @@ Enforce strict evaluate options and lossless REPL call transport. Separate user 
 
 ## Unreleased
 
+- feat(embedded): `captureSecrets(session)` installs a frame preload that reports passwords the user submits (own tab, Enter in an agent tab, GET forms) so they are redacted from agent output too
 - Reuse observed refs directly across frames for observe, find, read, act, and expect; keep document identity without a second ref system.
 - Verify scoped targets with value, checked, selected, enabled, visibility, and text conditions, returning actual evidence on failure.
 - Return copyable continuation arguments; accept popup entries and download results directly in follow-up calls.
