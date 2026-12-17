@@ -147,14 +147,12 @@ Chrome updates the store extension independently. If the old host is still runni
 | Component | Name or location |
 | --- | --- |
 | Data and settings | `~/.browsermcp` |
-| User adapters | `~/.browsermcp/adapters` |
 | Launcher | `~/.browsermcp/bin/browsermcp-launcher` (`.cmd` on Windows) |
 | Native Messaging host | `com.browsermcp.host` |
 | MCP client entry | `browsermcp` |
-| MCP resource URIs | `browsermcp://docs/{name}`, `browsermcp://sites` |
-| Adapter SDK | `@jackwener/browsermcp/adapter-sdk` |
+| MCP resource URIs | `browsermcp://docs/{name}` |
 
-Install the matching updated extension and run `browsermcp setup` to register this host and launcher. Old directories, environment variables, SDK aliases, and client entries are not migrated. Remove obsolete client entries manually. The new extension storage keys start fresh, including the browser ID; choose a new ID with `browsermcp doctor --json` if selecting a particular profile.
+Install the matching updated extension and run `browsermcp setup` to register this host and launcher. Old directories, environment variables, and client entries are not migrated. Remove obsolete client entries manually. The new extension storage keys start fresh, including the browser ID; choose a new ID with `browsermcp doctor --json` if selecting a particular profile.
 
 ## Local connections and browser selection
 
@@ -172,9 +170,7 @@ Settings live in `~/.browsermcp/config.json`. For example:
 
 ```json
 {
-  "cursor": false,
-  "sites": ["twitter", "reddit"],
-  "sitesWrite": []
+  "cursor": false
 }
 ```
 
@@ -182,12 +178,10 @@ Settings live in `~/.browsermcp/config.json`. For example:
 |---|---|
 | `browserId` | Optional profile selection when several browser hosts are connected; listed by `doctor --json` |
 | `cursor` | Show the agent cursor overlay (default: `false`; enabling it inserts a visible DOM overlay) |
-| `sites` | Site commands to enable at startup, read-only |
-| `sitesWrite` | Sites whose write commands should also be enabled |
 
-Element refs and action targets are kept in the extension's isolated world, without DOM marker attributes. Screenshot annotations are also opt-in (`annotate: true`) and temporarily insert DOM overlays during capture. Leave cursor and annotations disabled when DOM overlays are unwanted.
+Element refs and action targets are kept in the extension's isolated world, without DOM marker attributes. Leave the cursor disabled when DOM overlays are unwanted.
 
-The same state directory contains one discovery record per host under `run/<instanceId>.json`, and user-defined adapters under `adapters/<site>/<name>.js`. IPC endpoints are allocated automatically; do not put their paths in MCP client configuration.
+The same state directory contains one discovery record per host under `run/<instanceId>.json`. IPC endpoints are allocated automatically; do not put their paths in MCP client configuration.
 
 ## Troubleshooting
 

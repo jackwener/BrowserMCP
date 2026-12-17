@@ -43,4 +43,4 @@ MCP client 通过 stdio 连接 launcher，launcher 通过本地 Unix domain sock
 
 ## 本地配置
 
-数据、配置与用户 adapters 使用 `~/.browsermcp`，launcher 为 `~/.browsermcp/bin/browsermcp-launcher`（Windows 使用 `.cmd`）。运行 `browsermcp setup` 注册新路径。旧目录、环境变量和 adapter import 别名不会继续使用；旧 MCP client entry 需要手动移除。adapters 使用 `@jackwener/browsermcp/adapter-sdk`。
+数据与配置使用 `~/.browsermcp`，launcher 为 `~/.browsermcp/bin/browsermcp-launcher`（Windows 使用 `.cmd`）。运行 `browsermcp setup` 注册新路径。旧目录和环境变量不会继续使用；旧 MCP client entry 需要手动移除。
