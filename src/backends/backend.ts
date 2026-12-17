@@ -9,5 +9,7 @@ export interface BrowserBackend {
   createPage(options: PageOptions): Promise<ManagedRuntimePage>;
   subscribe(listener: (event: BrowserEvent) => void): () => void;
   command?(action: Command['action'], params: Partial<Command>): Promise<{ data: unknown }>;
+  /** What the session's browser waits on a decision for (browser.pending); absent when the backend has no such queue. */
+  pendingFor?(session: string): Array<{ id: string; kind: string; title: string; tabId?: number; choices?: string[]; fields?: Record<string, { type: string; required?: boolean }> }>;
   dispose(): Promise<void>;
 }
