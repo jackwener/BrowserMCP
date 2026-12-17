@@ -21,9 +21,10 @@ const guest = createGuest({
   post: message => parentPort.postMessage(message),
   types,
   scope: { get: () => storage.getStore(), run: (run, fn) => storage.run(run, fn) },
+  setGlobal: (name, value) => { evaluator.context[name] = value; },
 });
 Object.assign(evaluator.context, guest.globals(workerData.globals));
 parentPort.on('message', message => {
-  if (message.kind === 'run') { guest.runCell(message.run, () => evaluator.evaluate(message.code, message.run)).catch(fatal); return; }
+  if (message.kind === 'run') { guest.runCell(message.run, () => evaluator.evaluate(message.code, message.run), message.prelude).catch(fatal); return; }
   guest.receive(message);
 });

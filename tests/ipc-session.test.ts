@@ -3,6 +3,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { Runtime } from '../src/runtime/runtime.js';
 import { startIpcServer } from '../src/host/ipc.js';
 import { connectHost, type HostState, type HostDiagnostic } from '../src/host/state.js';
+import { runCode } from './helpers/results.js';
 import { connectSocket, probeSocket, attachSocket } from '../src/host/socket.js';
 
 describe('Local IPC client sessions', () => {
@@ -11,7 +12,6 @@ describe('Local IPC client sessions', () => {
 
   it('keeps two MCP clients in separate runtime sessions and cleans up only the departing one', async () => {
     const rt = new Runtime();
-    await rt.init();
     open.push(() => rt.shutdown());
     const host = await startIpcServer(rt, { version: 'test', probe: async () => ({ browserId: 'test', extensionResponsive: true }) });
     open.push(() => host.close());
@@ -23,21 +23,21 @@ describe('Local IPC client sessions', () => {
       attachSocket(transport);
       await client.connect(transport);
       open.push(() => client.close());
-      await client.callTool({ name: 'doctor', arguments: {} });
+      await client.callTool({ name: 'browser_docs', arguments: { topic: 'status' } });
       return client;
     };
     const first = await connect('client-one');
     const second = await connect('client-two');
     const js = async (client: Client, code: string) => {
-      const result = await client.callTool({ name: 'js', arguments: { code } });
-      return JSON.parse((result.content as Array<{text: string}>)[0].text);
+      const result = runCode(client)(code);
+      return result;
     };
-    expect(await js(first, 'let count = 1; function next() { return ++count }; next()')).toMatchObject({ ok: true, value: 2 });
-    expect(await js(first, 'next()')).toMatchObject({ ok: true, value: 3 });
-    expect(await js(second, 'typeof count')).toMatchObject({ ok: true, value: 'undefined' });
+    expect(await js(first, 'let count = 1; function next() { return ++count }; next()')).toMatchObject({ isError: false, value: 2 });
+    expect(await js(first, 'next()')).toMatchObject({ isError: false, value: 3 });
+    expect(await js(second, 'typeof count')).toMatchObject({ isError: false, value: 'undefined' });
     // Cancellation travels over IPC and leaves the other client usable.
     const abort = new AbortController();
-    const pending = first.callTool({ name: 'js', arguments: { code: 'await new Promise(() => {})' } }, { signal: abort.signal });
+    const pending = first.callTool({ name: 'browser_run_code', arguments: { code: 'await new Promise(() => {})' } }, { signal: abort.signal });
     const cancelled = expect(pending).rejects.toThrow();
     await expect.poll(() => [...rt.sessions.values()].some(s => s.js?.status().state === 'running')).toBe(true);
     abort.abort();
@@ -46,14 +46,14 @@ describe('Local IPC client sessions', () => {
     expect(rt.sessions.size).toBe(2);
     await first.close();
     await expect.poll(() => rt.sessions.size).toBe(1);
-    expect(await js(second, 'typeof count')).toMatchObject({ ok: true, value: 'undefined' });
+    expect(await js(second, 'typeof count')).toMatchObject({ isError: false, value: 'undefined' });
     await second.close();
     await expect.poll(() => rt.sessions.size).toBe(0);
   });
   it('arbitrates duplicate browser hosts without probing sessions or disturbing existing clients', async () => {
     const runtimes: Runtime[] = [], states: HostState[] = [];
     const add = async (browserId: string, healthy = true) => {
-      const rt = new Runtime(); await rt.init(); runtimes.push(rt); open.push(() => rt.shutdown());
+      const rt = new Runtime(); runtimes.push(rt); open.push(() => rt.shutdown());
       const host = await startIpcServer(rt, { version: 'test', probe: async () => ({ browserId, extensionResponsive: healthy }) });
       open.push(() => host.close());
       const state = { ...host, pid: process.pid, browserId, version: 'test' };
@@ -73,9 +73,9 @@ describe('Local IPC client sessions', () => {
     await add('other-browser');
     await expect(connectHost(undefined, states)).rejects.toMatchObject({ code: 'browser_selection_required' });
     expect(runtimes.reduce((n, rt) => n + rt.sessions.size, 0)).toBe(2);
-    const result = await first.client.callTool({ name: 'js', arguments: { code: '21 * 2' } });
-    expect(result.isError).not.toBe(true);
-    expect(JSON.stringify(result)).toContain('42');
+    const result = await runCode(first.client)('21 * 2');
+    expect(result.isError).toBe(false);
+    expect(result.value).toBe(42);
   });
 
 });

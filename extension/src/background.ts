@@ -37,7 +37,7 @@ host.connect();
 // ── helpers ──
 function sessionFor(cmd: Command): Session {
   const key = cmd.session ?? 'default';
-  return sessions.get(key, cmd.surface ?? 'browser');
+  return sessions.get(key);
 }
 function isSafeNavigationUrl(url: string): boolean { return url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:text/html'); }
 function normalizeUrl(url?: string): string {
@@ -87,7 +87,7 @@ async function handleCommand(cmd: Command): Promise<Result> {
         const downloadFrom = executor.downloadCursor(tabId);
         // the action budget is the spec's own timeout (default 3s) — never the whole command deadline
         // Show the cursor at the action point but never block input on its arrival (waitForArrival:false) — the overlay is a UX affordance, not on the latency path.
-        const { result, error, openedTabs } = await sessions.withChildTabs(tabId, () => performAct(tabId, { ...cmd.act!, timeoutMs: Math.min(cmd.act!.timeoutMs ?? 3000, 60_000) }, { aggressive: s.surface === 'browser', cursor: cmd.act!.cursor ? (x, y) => sessions.cursor(s, tabId, x, y, false) : undefined }));
+        const { result, error, openedTabs } = await sessions.withChildTabs(tabId, () => performAct(tabId, { ...cmd.act!, timeoutMs: Math.min(cmd.act!.timeoutMs ?? 3000, 60_000) }, { aggressive: true, cursor: cmd.act!.cursor ? (x, y) => sessions.cursor(s, tabId, x, y, false) : undefined }));
         const started = executor.pageDownloadsAfter(tabId, downloadFrom).map(({ seq, guid, url, suggestedFilename }) => ({ seq, ...(guid && { guid }), url, suggestedFilename }));
         if (error) {
           const failure = errorResult(cmd.id, error);
@@ -126,7 +126,7 @@ async function handleCommand(cmd: Command): Promise<Result> {
         const dialog = await executor.handleDialog(tabId, op === 'accept', cmd.text);
         return pageScoped(cmd.id, tabId, { handled: op, dialog });
       }
-      case 'console': { const tabId = await sessions.resolveTab(s, cmd.page); await executor.ensureAttached(tabId, s.surface === 'browser'); return pageScoped(cmd.id, tabId, executor.readConsole(tabId, cmd.streamRead)); }
+      case 'console': { const tabId = await sessions.resolveTab(s, cmd.page); await executor.ensureAttached(tabId, true); return pageScoped(cmd.id, tabId, executor.readConsole(tabId, cmd.streamRead)); }
       case 'history': {
         const tabId = await sessions.resolveTab(s, cmd.page);
         const op = cmd.historyOp ?? 'reload';
@@ -176,7 +176,7 @@ async function handleExec(cmd: Command, s: Session): Promise<Result> {
   if (!cmd.code) return { id: cmd.id, ok: false, error: 'Missing code' };
   const tabId = await sessions.resolveTab(s, cmd.page);
   await ensureLoaded(tabId);
-  const aggressive = s.surface === 'browser';
+  const aggressive = true;
   if (cmd.world === 'engine') {
     const route = await routeFrames(tabId, frameSteps(cmd.frame), aggressive);
     // Page-module reads (observe, find, read, expect) see controls inside closed shadow roots once they are adopted.
@@ -211,7 +211,7 @@ async function handleNavigate(cmd: Command, s: Session): Promise<Result> {
   if (!cmd.url) return { id: cmd.id, ok: false, error: 'Missing url' };
   if (!isSafeNavigationUrl(cmd.url)) return { id: cmd.id, ok: false, error: 'Blocked URL scheme — only http:// and https:// are allowed', errorCode: 'invalid_url' };
   const hadTab = s.preferredTabId !== null || Boolean(cmd.page);
-  const tabId = await sessions.resolveTab(s, cmd.page, cmd.url);
+  const tabId = await sessions.resolveTab(s, cmd.page);
   const before = await chrome.tabs.get(tabId);
   const target = cmd.url;
   if (normalizeUrl(before.url) === normalizeUrl(target) || (before.pendingUrl && normalizeUrl(before.pendingUrl) === normalizeUrl(target))) {
@@ -226,8 +226,6 @@ async function handleNavigate(cmd: Command, s: Session): Promise<Result> {
   let navError: string | null = null;
   const onErr = (d: chrome.webNavigation.WebNavigationFramedErrorCallbackDetails) => { if (d.tabId === tabId && d.frameId === 0) navError = d.error; };
   chrome.webNavigation.onErrorOccurred.addListener(onErr);
-  // Adapter tabs may be provisioned blank before the command starts; arm capture before their first navigation too.
-  if (s.surface === 'adapter') await executor.ensureAttached(tabId, false).catch(() => {});
   await chrome.tabs.update(tabId, { url: target });
   let timedOut = false;
   await new Promise<void>((resolve) => {
@@ -299,10 +297,10 @@ async function handleCdp(cmd: Command, s: Session): Promise<Result> {
   if (!cmd.cdpMethod) return { id: cmd.id, ok: false, error: 'Missing cdpMethod' };
   executor.checkPublicCdp(cmd.cdpMethod);
   const tabId = await sessions.resolveTab(s, cmd.page);
-  await executor.ensureAttached(tabId, s.surface === 'browser');
+  await executor.ensureAttached(tabId, true);
   const params = cmd.cdpParams ?? {};
   const { result, error } = await sessions.withChildTabs(tabId, () => cmd.cdpTarget
-    ? executor.sendCommandInFrameTarget(tabId, cmd.cdpTarget.frameId, cmd.cdpMethod!, params, s.surface === 'browser', commandTimeoutMs(cmd) ?? 30_000)
+    ? executor.sendCommandInFrameTarget(tabId, cmd.cdpTarget.frameId, cmd.cdpMethod!, params, true, commandTimeoutMs(cmd) ?? 30_000)
     : executor.sendDebuggerCommand({ tabId }, cmd.cdpMethod!, params, commandTimeoutMs(cmd)));
   if (error) throw error;
   return pageScoped(cmd.id, tabId, result);

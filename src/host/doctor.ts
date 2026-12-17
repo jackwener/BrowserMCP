@@ -46,7 +46,7 @@ export async function doctor(): Promise<DoctorResult> {
     const connection = await connectHost(undefined, hosts, probes);
     state = connection.state;
     try {
-      const result = await connection.client.callTool({ name: 'doctor', arguments: {} }, { timeout: 1500 });
+      const result = await connection.client.callTool({ name: 'browser_docs', arguments: { topic: 'status' } }, { timeout: 1500 });
       const text = result.content.find(item => item.type === 'text');
       if (!text || text.type !== 'text' || result.isError) throw new Error('Invalid host status');
       report = JSON.parse(text.text) as DoctorReport;

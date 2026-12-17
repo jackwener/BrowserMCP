@@ -1,6 +1,6 @@
 /**
  * Secret values (passwords, one-time codes, card numbers) never reach the model, however agent code read them:
- * `evaluate`, `js`, network bodies, console logs or a site adapter. The host collects the current values of the secret
+ * `evaluate`, `js`, network bodies or console logs. The host collects the current values of the secret
  * fields in the session's tabs and removes those exact strings from every text it returns. A value the code transformed
  * (encoded, split, hashed) is not recognised; observation and reads already mask the fields themselves.
  */

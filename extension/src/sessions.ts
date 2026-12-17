@@ -16,7 +16,6 @@ export type Mark = 'deliverable' | 'handoff' | null;
 export interface Lease { tabId: number; origin: Origin; /** Keep native mute state instead of the session default; ownership remains session-managed. */ nativeMute?: boolean; mark: Mark; title?: string; url?: string; claimedAt: number; state: 'active' | 'handoff' }
 export interface Session {
   key: string;
-  surface: 'browser' | 'adapter';
   name: string | null;
   groupId: number | null;
   windowId: number | null;
@@ -32,7 +31,7 @@ type ChildTab = { page: string; tabId: number; url?: string; title?: string };
 type GroupColor = chrome.tabGroups.TabGroup['color'];
 type WindowChoice = { windowId: number; initialTab?: chrome.tabs.Tab };
 const GROUP_COLORS: GroupColor[] = ['blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange'];
-const IDLE_MS: Record<Session['surface'], number> = { browser: 60 * 60_000, adapter: 10 * 60_000 };
+const IDLE_MS = 60 * 60_000;
 const CONTENT_FILE = 'content/cursor.js';
 
 export class SessionError extends Error { constructor(readonly code: string, message: string, readonly hint?: string) { super(message); } }
@@ -72,7 +71,6 @@ export class SessionManager {
           if (leases.size === 0) continue;
           const session = { ...st, leases, idleTimer: null };
           this.sessions.set(st.key, session);
-          if (st.surface === 'adapter' && st.windowId !== null && this.adapterWindowId === null) this.adapterWindowId = st.windowId;
           this.scheduleIdle(session);
         }
       } catch { /* storage unavailable */ }
@@ -113,16 +111,16 @@ export class SessionManager {
       for (const observer of this.childObservers.get(d.sourceTabId) ?? []) observer(child);
       void child;
     });
-    chrome.windows.onRemoved.addListener((windowId) => { if (this.adapterWindowId === windowId) this.adapterWindowId = null; for (const s of this.sessions.values()) if (s.windowId === windowId) { s.windowId = null; s.groupId = null; } });
+    chrome.windows.onRemoved.addListener((windowId) => { for (const s of this.sessions.values()) if (s.windowId === windowId) { s.windowId = null; s.groupId = null; } });
     void this.restore();
   }
 
   async ready(): Promise<void> { await this.restore(); }
 
-  get(key: string, surface: 'browser' | 'adapter' = 'browser'): Session {
+  get(key: string): Session {
     let s = this.sessions.get(key);
     if (!s) {
-      s = { key, surface, name: null, groupId: null, windowId: null, leases: new Map(), preferredTabId: null, visible: false, idleTimer: null, lastActivity: Date.now() };
+      s = { key, name: null, groupId: null, windowId: null, leases: new Map(), preferredTabId: null, visible: false, idleTimer: null, lastActivity: Date.now() };
       this.sessions.set(key, s);
     }
     return s;
@@ -134,7 +132,7 @@ export class SessionManager {
   }
   private scheduleIdle(s: Session): void {
     if (s.idleTimer) clearTimeout(s.idleTimer);
-    const remaining = Math.max(0, IDLE_MS[s.surface] - (Date.now() - s.lastActivity));
+    const remaining = Math.max(0, IDLE_MS - (Date.now() - s.lastActivity));
     s.idleTimer = setTimeout(() => { void this.finalize(s, [], true).catch(() => {}); }, remaining);
   }
   ownerOf(tabId: number): Session | null { for (const s of this.sessions.values()) if (s.leases.has(tabId)) return s; return null; }
@@ -170,9 +168,9 @@ export class SessionManager {
 
   private async pickWindow(): Promise<WindowChoice> {
     const focused = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
-    if (focused?.id !== undefined && focused.type === 'normal' && focused.id !== this.adapterWindowId) return { windowId: focused.id };
+    if (focused?.id !== undefined && focused.type === 'normal') return { windowId: focused.id };
     const all = await chrome.windows.getAll({ windowTypes: ['normal'] });
-    const existing = all.find((w) => w.id !== undefined && w.id !== this.adapterWindowId);
+    const existing = all.find((w) => w.id !== undefined);
     return existing?.id !== undefined ? { windowId: existing.id } : this.createWindow();
   }
 
@@ -182,7 +180,6 @@ export class SessionManager {
   }
 
   private async ensureGroup(s: Session, tabId: number): Promise<void> {
-    if (s.surface === 'adapter') return; // background adapter runs stay out of the user's tab strip folders
     const title = s.name ?? 'BrowserMCP';
     if (s.groupId !== null) {
       try { await chrome.tabs.group({ groupId: s.groupId, tabIds: [tabId] }); return; } catch { s.groupId = null; }
@@ -192,17 +189,8 @@ export class SessionManager {
     await chrome.tabGroups.update(groupId, { title, color: this.colorFor(s.key) }).catch(() => {});
   }
 
-  /** Background adapter runs get their own minimized window so they never clutter the user's tab strip. */
-  private adapterWindowId: number | null = null;
-  private async pickAdapterWindow(): Promise<WindowChoice> {
-    if (this.adapterWindowId !== null) { try { await chrome.windows.get(this.adapterWindowId); return { windowId: this.adapterWindowId }; } catch { this.adapterWindowId = null; } }
-    const choice = await this.createWindow('minimized');
-    this.adapterWindowId = choice.windowId;
-    return choice;
-  }
-
   async createTab(s: Session, url?: string): Promise<{ tabId: number; page: string; tab: chrome.tabs.Tab }> {
-    const pick = async () => s.surface === 'adapter' && !s.visible ? this.pickAdapterWindow() : this.pickWindow();
+    const pick = () => this.pickWindow();
     let choice: WindowChoice = s.windowId === null ? await pick() : { windowId: s.windowId };
     const target = url && isHttp(url) ? url : 'about:blank';
     // Register the load watcher before the tab exists so a fast (cached) load is never missed.
@@ -226,7 +214,7 @@ export class SessionManager {
       catch { s.windowId = null; s.groupId = null; choice = await pick(); tab = choice.initialTab ?? await chrome.tabs.create({ windowId: choice.windowId, url: 'about:blank', active: s.visible }); }
       createdId = tab.id!;
       if (target !== 'about:blank') {
-        await executor.ensureAttached(createdId, s.surface === 'browser').catch(() => { /* attach on first command instead */ });
+        await executor.ensureAttached(createdId, true).catch(() => { /* attach on first command instead */ });
         try { await chrome.tabs.update(createdId, { url: target }); }
         catch (error) { throw new SessionError('page_not_loaded', `navigation to ${target} failed: ${String(error)}`); }
         await loadedP;
@@ -365,7 +353,7 @@ export class SessionManager {
   }
 
   /** Resolve the tab a page-scoped command targets; create one when the session has none. */
-  async resolveTab(s: Session, page?: string, initialUrl?: string): Promise<number> {
+  async resolveTab(s: Session, page?: string): Promise<number> {
     await this.touch(s);
     if (page) {
       let tabId: number;
@@ -388,7 +376,6 @@ export class SessionManager {
       try { await chrome.tabs.get(lease.tabId); s.preferredTabId = lease.tabId; return lease.tabId; }
       catch { s.leases.delete(lease.tabId); }
     }
-    if (s.surface === 'adapter') return (await this.createTab(s, initialUrl)).tabId;
     throw new SessionError('no_tab', 'No tab is controlled by this session', 'Use tab_open or tab_claim before a browser operation.');
   }
 

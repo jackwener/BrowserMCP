@@ -1,7 +1,7 @@
 {
   "name": "@jackwener/browsermcp",
   "version": "0.0.44",
-  "description": "Chrome-backed MCP browser service with optional site adapters.",
+  "description": "Chrome-backed MCP browser service with a Playwright-shaped agent API.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/jackwener/BrowserMCP.git"
@@ -19,7 +19,7 @@
     "browsermcp": "dist/src/main.js"
   },
   "scripts": {
-    "build": "node scripts/clean.mjs && node scripts/extract-playwright-injected.mjs && tsc -p tsconfig.json && node scripts/gen-adapter-manifest.mjs && node scripts/gen-api-reference.mjs && node scripts/render-icons.mjs && node scripts/build-extension.mjs && node scripts/copy-assets.mjs",
+    "build": "node scripts/clean.mjs && node scripts/extract-playwright-injected.mjs && tsc -p tsconfig.json && node scripts/gen-api-reference.mjs && node scripts/render-icons.mjs && node scripts/build-extension.mjs && node scripts/copy-assets.mjs",
     "build:ext": "node scripts/render-icons.mjs && node scripts/build-extension.mjs",
     "dev": "tsx src/main.ts",
     "test": "vitest run",
@@ -32,8 +32,7 @@
     "pack:store": "npm run build && node scripts/pack-extension.mjs store",
     "pack:manual": "npm run build && node scripts/pack-extension.mjs manual",
     "smoke:native": "node scripts/smoke-native-capabilities.mjs",
-    "generate:chrome": "node scripts/gen-chrome-reference.mjs",
-    "gen:adapters": "tsc -p tsconfig.json && node scripts/gen-adapter-manifest.mjs"
+    "generate:chrome": "node scripts/gen-chrome-reference.mjs"
   },
   "files": [
     "dist/",
@@ -42,9 +41,7 @@
     "docs/",
     "README.md",
     "CHANGELOG.md",
-    "LICENSE",
-    "adapters/",
-    "adapter-sdk/"
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {
@@ -56,8 +53,6 @@
     "@modelcontextprotocol/core": "^2.0.0",
     "@modelcontextprotocol/server": "^2.0.0",
     "jsonc-parser": "^3.3.1",
-    "tree-sitter-javascript": "^0.25.0",
-    "web-tree-sitter": "^0.27.0",
     "zod": "^4.6.5"
   },
   "devDependencies": {
@@ -70,10 +65,5 @@
     "typescript": "^5.9.3",
     "vitest": "^4.1.11"
   },
-  "exports": {
-    "./adapter-sdk": {
-      "types": "./adapter-sdk/index.d.ts",
-      "default": "./adapter-sdk/index.js"
-    }
-  }
+  "exports": {}
 }

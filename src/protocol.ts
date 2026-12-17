@@ -37,8 +37,6 @@ export interface Command {
   action: Action;
   /** Logical session (one MCP session ⇄ one named tab group). */
   session?: string;
-  /** Surface policy: interactive browser session vs. background adapter run. */
-  surface?: 'browser' | 'adapter';
   /** Stable Chrome tab id, encoded as a string; the extension checks session ownership. */
   page?: string;
   code?: string;
@@ -124,6 +122,13 @@ export interface ActSpec {
   files?: string[];
   /** drag */
   to?: ActTarget;
+  /** click: Playwright's button, clickCount, modifiers and position (relative to the element's top-left corner) */
+  button?: 'left' | 'right' | 'middle';
+  clickCount?: number;
+  modifiers?: Array<'Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift'>;
+  position?: { x: number; y: number };
+  /** select: several options at once (strings match value or label) */
+  values?: Array<string | { value?: string; label?: string; index?: number }>;
 }
 /** A native JavaScript dialog currently blocking a tab. */
 export interface DialogInfo { type: 'alert' | 'confirm' | 'prompt' | 'beforeunload'; message: string; defaultPrompt?: string; url?: string; openedAt: number }

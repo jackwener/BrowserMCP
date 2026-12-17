@@ -6,11 +6,23 @@ import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
-import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
 const exec = promisify(execFile);
+
+/** browser_run_code result: markdown text ("### Result\n<value>" or "### Error\n<message>…(code: X)") plus _meta['browsermcp/result']. */
+function runResult(r) {
+  const text = r.content.filter(c => c.type === 'text').map(c => c.text).join('\n');
+  const section = name => new RegExp(`^### ${name}\\n([\\s\\S]*?)(?=\\n\\n### |$(?![\\s\\S]))`, 'm').exec(text)?.[1];
+  const raw = section('Result');
+  let value = raw;
+  if (raw !== undefined) { try { value = JSON.parse(raw); } catch { /* a string result stays raw */ } }
+  const errorText = section('Error');
+  const meta = r._meta?.['browsermcp/result'];
+  const error = errorText === undefined ? meta?.error : { code: /\(code: ([\w-]+)\)/.exec(errorText)?.[1] ?? meta?.error?.code, message: errorText.split(/\n\nHint: |\n\(code: /)[0] };
+  return { text, value, error, isError: Boolean(r.isError), meta };
+}
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "browsermcp setup ' $ e2e-"));
 const home = path.join(root, 'home');
 const preload = path.join(root, 'environment.mjs');
@@ -213,26 +225,19 @@ try {
   await mcp.connect(transport);
   const tools = await mcp.listTools();
   assert.equal(mcp.getServerVersion().name, 'browsermcp');
-  assert(tools.tools.some((tool) => tool.name === 'js'));
-  assert(tools.tools.some((tool) => tool.name === 'doctor'));
-  const js = async code => {
-    const result = await mcp.callTool({ name: 'js', arguments: { code } });
-    return JSON.parse(result.content.find(item => item.type === 'text').text);
-  };
-  assert.equal((await js('let counter = await Promise.resolve(1); counter + 1')).value, 2);
-  assert.equal((await js('throw null')).ok, false);
-  assert.equal((await js('counter += 1; counter')).value, 2);
+  assert.deepEqual(tools.tools.map((tool) => tool.name).sort(), ['browser_docs', 'browser_run_code', 'browser_snapshot', 'browser_tabs']);
+  const run = async code => runResult(await mcp.callTool({ name: 'browser_run_code', arguments: { code } }));
+  assert.equal((await run('let counter = await Promise.resolve(1); counter + 1')).value, 2);
+  const thrown = await run('throw null');
+  assert.equal(thrown.isError, true);
+  assert(thrown.error, thrown.text);
+  assert.equal((await run('counter += 1; counter')).value, 2);
+  const status = await mcp.callTool({ name: 'browser_docs', arguments: { topic: 'status' } });
+  assert(!status.isError, JSON.stringify(status));
+  assert.equal(JSON.parse(status.content[0].text).javascript.state, 'idle');
   await mcp.close();
   mcp = null;
   console.log('PASS MCP: registered command executes persistent JavaScript and recovers after errors through the native host');
-
-  // User adapters resolve the SDK through the published package name.
-  const userAdapter = path.join(stateDir, 'adapters', 'sdk-check.js');
-  fs.writeFileSync(userAdapter, "import { defineAdapter } from '@jackwener/browsermcp/adapter-sdk'; export default defineAdapter({description:'sdk',access:'read',args:[],run:async()=>42});");
-  const userResult = await exec(process.execPath, ['--input-type=module', '-e',
-    `const {default: adapter} = await import(${JSON.stringify(pathToFileURL(userAdapter).href)}); console.log(await adapter.run());`], { env });
-  assert.equal(userResult.stdout.trim(), '42');
-  console.log('PASS rename: MCP identity and scoped adapter SDK imports');
 
   // A live connection must not hide a broken on-disk registration; setup repairs it.
   manifest.allowed_origins = [];
@@ -283,7 +288,7 @@ try {
   const recovered = new Client({ name: 'setup-recovered', version: '0.0.0' });
   mcp = recovered;
   await recovered.connect(new StdioClientTransport({ command: manifest.path, args: ['stdio'], env: launcherEnv }));
-  assert((await recovered.listTools()).tools.some(tool => tool.name === 'js'));
+  assert((await recovered.listTools()).tools.some(tool => tool.name === 'browser_run_code'));
   await recovered.close();
   mcp = null;
   console.log('PASS startup health: live host cannot hide missing Node/package; setup repairs both without changing client commands');

@@ -8,7 +8,7 @@ import { connectSocket, probeSocket, attachSocket, removeIpcEndpoint, type Socke
 export const RUN_DIR = path.join(BROWSERMCP_DIR, 'run');
 export const CONFIG_FILE = path.join(BROWSERMCP_DIR, 'config.json');
 export interface HostState { pid: number; browserId: string; instanceId: string; endpoint: string; version: string; startedAt: number }
-export interface Config { browserId?: string; cursor?: boolean; sites?: string[]; sitesWrite?: string[] }
+export interface Config { browserId?: string; cursor?: boolean }
 export function readConfig(): Config {
   try { return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')) as Config; } catch { return {}; }
 }

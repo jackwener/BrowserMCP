@@ -2,11 +2,7 @@
  * The guest half of the js bridge: the evaluator's side of every API call, write, image and run result.
  * It runs where agent code runs — a worker thread for local sessions (js-worker.mjs), or a sandboxed renderer for
  * remote ones (electron/isolate.ts) — and talks to the host only through `post` and `receive`. No platform imports.
- *
- * Two kinds of run share one guest:
- * - a REPL cell: calls are attributed to the cell that is active when they are made;
- * - an adapter invocation (`invoke`): its context objects are bound to the invocation, and so is everything they
- *   return, so invocations can overlap each other and a cell.
+ * Calls are attributed to the REPL cell that is active when they are made.
  */
 
 /** Plain-JS type checks; the worker passes node:util types, which also recognise objects from another realm. */
@@ -18,15 +14,17 @@ export const realmTypes = {
   isAnyArrayBuffer: v => v instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && v instanceof SharedArrayBuffer),
 };
 
+import { createPlaywright } from './js-playwright.mjs';
+
 const NODE_GLOBAL = /^(require|process|Buffer|__dirname|__filename|module|exports) is not defined/;
 export const errorData = (e, opts = {}) => ({ name: e?.name ?? 'Error', message: e?.message ?? String(e), stack: e?.stack, code: e?.code, hint: e?.hint ?? (e?.name === 'SyntaxError' && /Illegal return statement/.test(e.message)
-  ? 'This cell runs at REPL top level. Replace `return value;` with `value;` or use `nodeRepl.write(value)`. `return` is valid inside functions.'
-  : e?.name === 'ReferenceError' && /^(page|context|locator) is not defined/.test(e.message)
-    ? 'There is no Playwright page/context here. Open or get a Tab: let tab = await browser.tabs.new(url) (or browser.tabs.selected(), browser.user.claimTab({active:true})), then tab.observe() / tab.act({target, action}) / tab.expect({...}) / tab.read().'
-  : e?.name === 'TypeError' && /\b(locator|getBy\w+|\$\$?|frameLocator|first|last|nth)\(\.\.\.\)\.\w+ is not a function/.test(e.message)
-    ? 'Tab methods return promises, not Playwright locators. Act in one call: await tab.act({target:{role:"button", name:"Save"}, action:"click"}) (target can also be {ref} from tab.observe(), {selector} or {text}).'
+  ? 'This cell runs at REPL top level. Replace `return value;` with `value;` (the last expression is the result) or use console.log(value). `return` is valid inside functions, and in the `async (page) => { … }` form.'
+  : e?.name === 'ReferenceError' && /^(browser|tab|helper|agent) is not defined/.test(e.message)
+    ? '`page` is the current tab, a Playwright Page; `context` is its BrowserContext. Borrow a tab the user has open with await user.claim({active:true}); list them with await user.tabs().'
+  : e?.name === 'TypeError' && /\.then is not a function|is not iterable/.test(e.message) && /locator|getBy/.test(e.stack ?? '')
+    ? 'Locators are built synchronously (page.getByRole(...)), and their actions and reads return promises: await locator.click(), await locator.innerText().'
   : e?.name === 'ReferenceError' && opts.web && NODE_GLOBAL.test(e.message)
-    ? 'A remote session runs JavaScript in a browser sandbox, without Node (require, process, Buffer, files). Use web APIs (TextEncoder, atob/btoa, crypto, URL) and the browser, tab and sites objects; run page code with tab.evaluate.'
+    ? 'A remote session runs JavaScript in a browser sandbox, without Node (require, process, Buffer, files). Use web APIs (TextEncoder, atob/btoa, crypto, URL) and page, context; run page code with page.evaluate.'
   : undefined), data: e?.data });
 
 /** Point a syntax error at the cell's own line, with two lines of context on each side. */
@@ -89,21 +87,15 @@ export function unpack(text) {
  *   `scope` tracks which cell an async continuation belongs to (AsyncLocalStorage in the worker); without it the active
  *   cell is the scope. `web`: the evaluator has no Node, which error hints mention.
  */
-export function createGuest({ post, types = realmTypes, scope, web = false }) {
+export function createGuest({ post, types = realmTypes, scope, web = false, setGlobal }) {
   const describe = error => errorData(error, { web });
   const pending = new Map();
   const handles = new WeakMap();
-  const invocations = new Map();
   let sequence = 0;
   let active;
   const cellScope = scope ?? { get: () => active, run: (_run, fn) => fn() };
 
-  function currentRun(bound) {
-    if (bound !== undefined) {
-      const run = invocations.get(bound);
-      if (!run) throw new Error('This adapter call has finished. Await API operations before it returns.');
-      return run;
-    }
+  function currentRun() {
     const run = cellScope.get();
     if (!run || run !== active) throw new Error('This js call has finished. Run and await API operations inside an active js call.');
     return run;
@@ -134,11 +126,17 @@ export function createGuest({ post, types = realmTypes, scope, web = false }) {
     return outcome;
   }
 
+  const playwrightObject = value => {
+    const proto = Object.getPrototypeOf(value);
+    return Boolean(pw && proto && proto !== Object.prototype && proto !== Array.prototype && typeof proto.constructor === 'function' && pw.isApiObject(value));
+  };
   function encode(value, seen = new WeakSet()) {
     if (value && handles.has(value)) return ['remote', handles.get(value)];
     if (typeof value === 'function') return ['function', value.toString()];
     if (!value || typeof value !== 'object') return ['value', value];
     if (ArrayBuffer.isView(value) || types.isAnyArrayBuffer(value)) return ['value', value];
+    // API objects (Page, Locator, Response …) print as Playwright does (`getByRole('button')`), not their internals.
+    if (playwrightObject(value)) return typeof value.toJSON === 'function' ? encode(value.toJSON(), seen) : ['value', String(value)];
     if (seen.has(value)) return ['value', '[circular]'];
     seen.add(value);
     let result;
@@ -179,15 +177,15 @@ export function createGuest({ post, types = realmTypes, scope, web = false }) {
     return Array.isArray(value) ? ['array', entries.map(([, v]) => v)] : ['object', entries];
   }
 
-  function decode(node, bound) {
+  function decode(node) {
     const [kind, value] = node;
     if (kind === 'value') return value;
-    if (kind === 'remote') return remote(value, [], bound);
-    if (kind === 'array') return value.map(v => decode(v, bound));
-    if (kind === 'object') return Object.fromEntries(value.map(([k, v]) => [k, decode(v, bound)]));
+    if (kind === 'remote') return remote(value, []);
+    if (kind === 'array') return value.map(v => decode(v));
+    if (kind === 'object') return Object.fromEntries(value.map(([k, v]) => [k, decode(v)]));
     throw new Error('Invalid RPC result envelope');
   }
-  function remote(descriptor, path, bound) {
+  function remote(descriptor, path) {
     const proxy = new Proxy(path.length || descriptor.callable ? function () {} : {}, {
       get(_target, key) {
         if (key === 'then') return undefined;
@@ -199,13 +197,13 @@ export function createGuest({ post, types = realmTypes, scope, web = false }) {
         if (key === 'toJSON') return () => descriptor.summary ?? { type: 'API' };
         if (typeof key !== 'string') return undefined;
         if (!path.length && Object.hasOwn(descriptor.props ?? {}, key)) return descriptor.props[key];
-        return remote(descriptor, [...path, key], bound);
+        return remote(descriptor, [...path, key]);
       },
       apply(_target, _this, args) {
-        const run = currentRun(bound);
+        const run = currentRun();
         const id = ++sequence;
         return track(run, new Promise((resolve, reject) => {
-          pending.set(id, { resolve, reject, bound });
+          pending.set(id, { resolve, reject });
           try { post({ kind: 'call', run: run.id, id, target: descriptor.$remote, path, args: encodeCall(args) }); }
           catch (error) { pending.delete(id); reject(error); }
         }));
@@ -215,14 +213,13 @@ export function createGuest({ post, types = realmTypes, scope, web = false }) {
     return proxy;
   }
 
-  // Output belongs to the running cell; output outside any cell (an adapter's console.log) is dropped.
+  // Output belongs to the running cell; output outside any cell is dropped.
   const emit = (kind, value) => {
     const run = cellScope.get();
     if (!run || run !== active) return;
     post({ kind, run: run.id, value: encode(value) });
   };
   const consoleObject = Object.fromEntries(['log', 'info', 'warn', 'error', 'debug'].map(level => [level, (...values) => emit('log', { level, values })]));
-  const nodeRepl = { write: value => emit('write', value), emitImage: async value => emit('image', value) };
 
   async function finish(run, outcome) {
     post({ kind: 'draining', run: run.id });
@@ -240,11 +237,39 @@ export function createGuest({ post, types = realmTypes, scope, web = false }) {
     catch (error) { return { ok: false, error }; }
   };
 
+  const toBytes = base64 => {
+    if (typeof Buffer === 'function') return Buffer.from(base64, 'base64');
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  };
+  /** The Playwright-shaped API over one host function (`op`, payload) → result. */
+  const playwright = (host) => createPlaywright({ host, emitImage: image => emit('image', image), toBytes });
+  let pw;
+  /** Per cell: `page` is the session's current page when the cell starts. */
+  const enter = prelude => { if (pw && setGlobal) setGlobal('page', pw.enter(prelude)); };
+
+  /**
+   * The cell globals. `__host` is the session's browser host: page, context, expect, user and session are built on
+   * it here; chrome and pending are the host's own objects.
+   */
+  function bindings(decoded) {
+    const { __host, webmcp: _webmcp, ...rest } = decoded;
+    if (!__host) return { console: consoleObject, ...rest };
+    pw = playwright((op, payload) => __host(op, payload));
+    const idOf = page => { if (!page || typeof page._id !== 'string') throw Object.assign(new Error('Pass a Page.'), { code: 'invalid_args' }); return page._id; };
+    return {
+      console: consoleObject, ...rest,
+      page: pw.enter(undefined), context: pw.context, expect: pw.expect, user: pw.user, session: pw.session,
+      webmcp: { list: (page, options) => __host('webmcpList', { page: idOf(page), options }), call: (page, name, input, options) => __host('webmcpCall', { page: idOf(page), name, input, options }) },
+    };
+  }
   return {
-    /** Bindings every cell sees: console, nodeRepl and the host's globals (browser, sites, …). */
-    globals(encoded) { return { console: consoleObject, nodeRepl, ...decode(encoded) }; },
+    /** Bindings every cell sees: console and the host's globals, with the Playwright API built over `__host`. */
+    globals(encoded) { return bindings(decode(encoded)); },
     /** Start a cell that is evaluated elsewhere (the renderer's evaluator is the host's CDP session). */
-    begin(id) { begin(id); },
+    begin(id, prelude) { begin(id); enter(prelude); },
     /** End a cell started with begin: settle its value, drain its calls, then report. */
     async end(id, evaluated) {
       const run = active?.id === id ? active : undefined;
@@ -253,8 +278,9 @@ export function createGuest({ post, types = realmTypes, scope, web = false }) {
       finally { if (active === run) active = undefined; }
     },
     /** Evaluate a cell here (the worker's in-process evaluator). */
-    runCell(id, evaluate) {
+    runCell(id, evaluate, prelude) {
       const run = begin(id);
+      enter(prelude);
       return cellScope.run(run, async () => {
         try { await finish(run, await settle(await evaluate())); }
         finally { if (active === run) active = undefined; }
@@ -266,23 +292,7 @@ export function createGuest({ post, types = realmTypes, scope, web = false }) {
         if (!request) return;
         pending.delete(message.id);
         if (message.error) request.reject(Object.assign(new Error(message.error.message), message.error));
-        else request.resolve(decode(message.value, request.bound));
-        return;
-      }
-      if (message.kind === 'invoke') {
-        // An adapter call: import its module and run it with a context bound to this invocation.
-        const run = { id: message.run, tasks: new Set() };
-        invocations.set(run.id, run);
-        void (async () => {
-          let outcome;
-          try {
-            const module = await import(message.module);
-            const descriptor = module.default;
-            if (!descriptor || typeof descriptor.run !== 'function') throw Object.assign(new Error(`${message.module} must \`export default defineAdapter({...})\``), { code: 'adapter_load' });
-            outcome = { ok: true, value: await descriptor.run(decode(message.context, run.id)) };
-          } catch (error) { outcome = { ok: false, error }; }
-          await finish(run, outcome);
-        })().finally(() => invocations.delete(run.id));
+        else request.resolve(decode(message.value));
       }
     },
   };

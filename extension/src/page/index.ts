@@ -89,7 +89,7 @@ function pageError(code: string, message: string, hint: string, data?: Record<st
 }
 function requireRef(ref: string): Element {
   const el = liveElement(ref);
-  if (!el) throw pageError('stale_ref', `Element ref ${ref} is stale or belongs to another document/frame.`, 'Observe again in the intended frame and use a returned ref with its frame path.');
+  if (!el) throw pageError('stale_ref', `Element ref ${ref} is stale or belongs to another document/frame.`, 'The element is gone or the page changed since that snapshot. Take a new snapshot and use a ref it shows, or a locator (getByRole, getByText …).');
   return el;
 }
 /** Register identity without retaining detached elements or evicting live refs from a large capture. */
@@ -134,7 +134,7 @@ const candidate = (el: Element): Candidate => ({ ref: ariaRefOf(el), role: roleO
 function frameHint(): { hint?: string } {
   // css= pierces shadow roots (open and adopted closed ones); frames nested inside frames belong to their own documents.
   const n = query('css=iframe,frame').length;
-  return n ? { hint: `This document contains ${n} frame${n > 1 ? 's' : ''} (more may be nested inside them), and a locator does not search inside frames. For a target in a frame, use its ref from observe (refs route to their frame) or pass target.frame from observe().frames[].frame.` } : {};
+  return n ? { hint: `This document contains ${n} frame${n > 1 ? 's' : ''} (more may be nested inside them), and a locator does not search inside frames. For a target in a frame use page.frameLocator('iframe').getByRole(…), or its ref from a snapshot (the snapshot shows frame content under the iframe line).` } : {};
 }
 /**
  * Role locators match names by case-insensitive substring ("Designer 1" also matches "Designer 10"–"19"). Of several
@@ -159,7 +159,9 @@ function ambiguity(n: number, selector: string, visibleN: number, matches: Eleme
   const candidates = matches.slice(0, 8).map(candidate);
   const list = candidates.map(c => `[ref=${c.ref}] ${c.role || c.tag}${c.name ? ` "${c.name}"` : ''} in ${c.within}${c.visible ? '' : ' (hidden)'}`).join('; ');
   const substring = name !== undefined ? ` A name matches by case-insensitive substring and no single one of these is named "${name}".` : '';
-  return { code: 'selector_ambiguous', message: `${n} elements match ${selector}${visibleN ? ` (${visibleN} visible)` : ''}: ${list}${n > 8 ? `; …${n - 8} more` : ''}`, hint: `Act on one of these refs, or scope the locator with within (a container ref or selector).${substring}`, candidates };
+  const lines = candidates.map((c, k) => `    ${k + 1}) ${c.role || c.tag}${c.name ? ` "${c.name}"` : ''} [ref=${c.ref}] in ${c.within}${c.visible ? '' : ' (hidden)'}`).join('\n');
+  void list;
+  return { code: 'selector_ambiguous', message: `strict mode violation: ${selector} resolved to ${n} elements${visibleN && visibleN !== n ? ` (${visibleN} visible)` : ''}:\n${lines}${n > 8 ? `\n    …${n - 8} more` : ''}`, hint: `Pick one: page.getByRef('<ref>') with a ref listed above, or narrow the locator (.filter({ hasText }), a container locator, .first()/.nth(i)).${substring}`, candidates };
 }
 
 // ── a label locator trusts the page's label → field links; a page can get them wrong ──
@@ -184,6 +186,13 @@ function labelConflict(el: Element, label: string): ResolveFail | null {
   if (!fields.includes(el)) fields.unshift(el);
   const list = fields.map(f => { const c = candidate(f); const labels = labelTexts(f); return `[ref=${c.ref}] ${(f as HTMLInputElement).type || f.tagName.toLowerCase()} field${f.id ? ` #${f.id}` : ''}${(f as HTMLInputElement).name ? ` name=${(f as HTMLInputElement).name}` : ''}${labels.length ? ` labelled ${labels.map(t => `"${t.slice(0, 40)}"`).join(' + ')}` : ' (no label)'}`; }).join('; ');
   return { error: { code: 'selector_ambiguous', message: `label "${label}" is ambiguous: ${why}. Fields in this form: ${list}`, hint: 'The page mislabels its fields. Pick the field by its ref (type, id and name show which is which) and do not type a secret into a field you have not identified.', candidates: fields.map(candidate) }, retry: false };
+}
+/** The label a target names: the old `{label}` target's, or a Playwright getByLabel('…') selector's (its last part). */
+function targetLabel(args: { label?: string; selector: string }): string | undefined {
+  if (args.label !== undefined) return args.label;
+  const m = /(?:^|>>\s*)internal:label=("(?:[^"\\]|\\.)*")[is]?\s*$/.exec(args.selector);
+  if (!m) return undefined;
+  try { return JSON.parse(m[1]) as string; } catch { return undefined; }
 }
 function fieldOf(el: Element): { type: string; name: string } | undefined {
   if (el instanceof HTMLInputElement) return { type: el.type, name: nameOf(el).replace(/\s+/g, ' ').trim().slice(0, 80) };
@@ -230,7 +239,8 @@ export async function resolve(args: ResolveArgs): Promise<ResolveOutcome> {
   if (!matches.length && fallback) { usedSelector = fallback; matches = query(fallback); }
   const el = strict ? singleTarget(matches, selector, args.name) : matches[0] ?? singleTarget(matches, selector, args.name);
   if ('error' in el) return el;
-  if (args.label !== undefined && usedSelector === selector) { const conflict = labelConflict(el, args.label); if (conflict) return conflict; }
+  const label = targetLabel(args);
+  if (label !== undefined && usedSelector === selector) { const conflict = labelConflict(el, label); if (conflict) return conflict; }
   for (const st of states) {
     const r = stateOf(el, st);
     if (r.received === 'error:notconnected') return { error: { code: 'stale_ref', message: 'element detached during resolution' }, retry: true };
@@ -247,8 +257,8 @@ export async function resolve(args: ResolveArgs): Promise<ResolveOutcome> {
   }
   for (const st of states) if (!is(el, st)) return { error: { code: `not_${st}`, message: `element is not ${st} after scrolling` }, retry: true };
   const b = el.getBoundingClientRect();
-  if (b.width <= 0 || b.height <= 0) return { error: { code: 'not_visible', message: 'element has no clickable box', hint: 'Retry this same target once with method:"dom". That runs HTMLElement.click() and sends no mouse event. Do not send it after a click that already returned ok.' }, retry: true };
-  const x = Math.max(0, b.left + b.width / 2), y = Math.max(0, b.top + b.height / 2);
+  if (b.width <= 0 || b.height <= 0) return { error: { code: 'not_visible', message: 'element has no clickable box (hidden or zero-size)', hint: 'Click the visible control that stands for it (often its label or a wrapper). Only if a click was not delivered: await locator.dispatchEvent("click") runs its click handlers without a mouse event.' }, retry: true };
+  const x = Math.max(0, args.position ? b.left + args.position.x : b.left + b.width / 2), y = Math.max(0, args.position ? b.top + args.position.y : b.top + b.height / 2);
   if (x > innerWidth || y > innerHeight) return { error: { code: 'not_visible', message: 'element is outside the viewport' }, retry: true };
   const tag = el.tagName.toLowerCase();
   const type = (el as HTMLInputElement).type;
@@ -314,11 +324,12 @@ export function fill(args: { value: string }): string {
   } catch (e) { return 'error:' + ((e as Error)?.message || String(e)); }
 }
 export function isChecked(): boolean | null { const el = actEl(); if (!el) return null; const r = stateOf(el, 'checked'); return r.received.startsWith('error:') ? null : r.matches; }
-export function select(args: { value: string }): SelectResult {
+export function select(args: { value?: string; values?: Array<string | { value?: string; label?: string; index?: number }> }): SelectResult {
   const el = actEl(); if (!el) return { error: 'gone' };
   const i = injected();
-  let r = i.selectOptions(el, [{ valueOrLabel: args.value }]);
-  if (r === 'error:optionsnotfound' && /^\d+$/.test(args.value)) r = i.selectOptions(el, [{ index: Number(args.value) }]);
+  const wanted = (args.values ?? [args.value ?? '']).map(v => typeof v === 'string' ? { valueOrLabel: v } : v);
+  let r = i.selectOptions(el, wanted);
+  if (r === 'error:optionsnotfound' && args.value !== undefined && /^\d+$/.test(args.value)) r = i.selectOptions(el, [{ index: Number(args.value) }]);
   if (typeof r === 'string' && r.startsWith('error:')) {
     const available = [...(el as HTMLSelectElement).options ?? []].map((o) => o.label || o.value).slice(0, 50);
     return { error: r.slice(6), available };
@@ -351,7 +362,7 @@ export function resolveUpload(args: { selector: string; fallback: string | null;
   const inForm = el.closest('form')?.querySelectorAll<HTMLInputElement>('input[type=file]') ?? [];
   const candidates = [...new Set([...direct, ...controlled, ...nested, ...inForm])];
   if (!candidates.length) candidates.push(...document.querySelectorAll<HTMLInputElement>('input[type=file]'));
-  if (candidates.length !== 1) return { error: { code: candidates.length ? 'selector_ambiguous' : 'not_a_file_input', message: candidates.length ? 'Several file inputs are available. Target one file-input ref from tab_observe.' : 'No file input is associated with this target.' } };
+  if (candidates.length !== 1) return { error: { code: candidates.length ? 'selector_ambiguous' : 'not_a_file_input', message: candidates.length ? 'Several file inputs are available. Target one of them (its ref from a snapshot, or a locator for that input).' : 'No file input is associated with this target.' } };
   const input = candidates[0];
   if (input.disabled) return { error: { code: 'not_enabled', message: 'The file input is disabled.' } };
   if (args.files > 1 && !input.multiple) return { error: { code: 'invalid_args', message: 'This file input accepts only one file.' } };
@@ -532,7 +543,8 @@ export function domClick(args: DomClickArgs): DomClickResult {
   if (!primary && args.fallback) matches = query(args.fallback);
   const el = singleTarget(matches, args.selector, args.name);
   if ('error' in el) return el;
-  if (args.label !== undefined && primary) { const conflict = labelConflict(el, args.label); if (conflict) return conflict; }
+  const label = targetLabel(args);
+  if (label !== undefined && primary) { const conflict = labelConflict(el, label); if (conflict) return conflict; }
   const enabled = stateOf(el, 'enabled');
   if (!enabled.matches) return { error: { code: 'not_enabled', message: `element is not enabled${enabled.received.startsWith('error:') ? ` (${enabled.received.slice(6)})` : ''}`, candidates: [candidate(el)] }, retry: true };
   rememberActionTarget(el);
@@ -837,7 +849,7 @@ export function aria(args: AriaArgs = {}): string {
     catch { refs = []; }
     const el = refs[0];
     if (refs.length !== 1 || !el?.isConnected || el.ownerDocument !== document) {
-      throw pageError('snapshot_ref_unavailable', `Could not resolve captured ref ${match[2]}.`, 'Use tab.observe({format:"dom"}) for independent DOM evidence.');
+      throw pageError('snapshot_ref_unavailable', `Could not resolve captured ref ${match[2]}.`, 'Retry the snapshot; if it repeats, read the element with a locator (innerText, getAttribute).');
     }
     elements.set(match[2], el);
   }
@@ -1083,7 +1095,85 @@ export function secretValues(): string[] {
   return [...out].slice(0, 32);
 }
 
-export const api = { check, resolve, resolveUpload, fileSelectionCount, pointInfo, focus, readValue, fill, isChecked, select, caretToEnd, actionTarget, clearActionTarget, activity, contentProbe, closedShadowCandidates, adoptShadowRoot, frameProbe, frameElement, clearFrameProbe, aria, observeFrame, visibleDom, readElement, find, findByQuery, elementAt, annotate, unannotate, armClickProbe, readClickProbe, domClick, readText, secretValues };
+// ── Playwright locator reads and element operations (the agent API's locator.innerText(), isVisible(), …) ──
+export type LocatorQueryResult = { value: unknown } | { missing: true } | { error: { code: string; message: string; hint?: string; candidates?: Candidate[] } };
+const ALL_OPS = new Set(['count', 'allInnerTexts', 'allTextContents', 'pick', 'refs']);
+/** Ops that answer for "no element" instead of waiting for one (Playwright: isVisible/isHidden never wait). */
+const NO_WAIT = new Set(['isVisible', 'isHidden']);
+export function locatorQuery(args: { selector: string; op: string; name?: string; event?: string; eventInit?: Record<string, unknown>; pick?: string }): LocatorQueryResult {
+  let matches: Element[];
+  try { matches = query(args.selector); }
+  catch (e) {
+    const code = (e as { code?: string })?.code;
+    if (code) throw e;
+    return { error: { code: 'invalid_selector', message: `Unexpected token in selector: ${(e as Error)?.message ?? String(e)}`, hint: 'Build locators with page.getByRole/getByText/getByLabel/locator(css); refs are written page.getByRef("e12").' } };
+  }
+  const op = args.op;
+  if (ALL_OPS.has(op)) {
+    if (op === 'count') return { value: matches.length };
+    if (op === 'allInnerTexts') return { value: matches.map(el => isCredentialField(el) ? '<redacted>' : (el as HTMLElement).innerText ?? el.textContent ?? '') };
+    if (op === 'allTextContents') return { value: matches.map(el => isCredentialField(el) ? '<redacted>' : el.textContent ?? '') };
+    if (op === 'refs') return { value: matches.map(el => ariaRefOf(el)) };
+    // pick: hand the matched elements to the page's own world through a DOM event both worlds see (locator.evaluate).
+    for (const el of matches) el.dispatchEvent(new CustomEvent(args.pick!, { bubbles: true, composed: true }));
+    return { value: matches.length };
+  }
+  if (!matches.length) {
+    if (op === 'isVisible') return { value: false };
+    if (op === 'isHidden') return { value: true };
+    return { missing: true };
+  }
+  if (matches.length > 1) {
+    const visible = matches.filter(el => is(el, 'visible'));
+    return { error: ambiguity(matches.length, args.selector, visible.length, visible.length ? visible : matches, args.name) };
+  }
+  const el = matches[0];
+  const state = (name: string): boolean | null => { const r = stateOf(el, name); return r.received.startsWith('error:') && name !== 'visible' ? null : r.matches; };
+  switch (op) {
+    case 'innerText': return { value: isCredentialField(el) ? '<redacted>' : (el as HTMLElement).innerText ?? el.textContent ?? '' };
+    case 'textContent': return { value: isCredentialField(el) ? '<redacted>' : el.textContent };
+    case 'innerHTML': return { value: el.innerHTML };
+    case 'inputValue': {
+      if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement)) return { error: { code: 'not_an_input', message: 'Not an <input>, <textarea> or <select> element', hint: 'Use innerText() or textContent() for other elements.' } };
+      return { value: isCredentialField(el) ? '<redacted>' : el.value };
+    }
+    case 'selectedValues': return { value: el instanceof HTMLSelectElement ? [...el.selectedOptions].map(o => o.value) : [] };
+    case 'getAttribute': return { value: el.getAttribute(args.name ?? '') };
+    case 'isVisible': return { value: is(el, 'visible') };
+    case 'isHidden': return { value: !is(el, 'visible') };
+    case 'isEnabled': return { value: state('enabled') };
+    case 'isDisabled': return { value: state('disabled') };
+    case 'isEditable': return { value: state('editable') };
+    case 'isChecked': {
+      const r = state('checked');
+      if (r === null) return { error: { code: 'not_checkable', message: 'Not a checkbox or radio button', hint: 'isChecked() applies to checkboxes, radios and elements with role checkbox/radio/switch.' } };
+      return { value: r };
+    }
+    case 'isFocused': { let a = document.activeElement; while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement; return { value: a === el }; }
+    case 'boundingBox': { const r = el.getBoundingClientRect(); return { value: r.width || r.height ? { x: r.left, y: r.top, width: r.width, height: r.height } : null }; }
+    case 'accessibleName': return { value: nameOf(el) };
+    case 'role': return { value: roleOf(el) };
+    case 'ref': return { value: ariaRefOf(el) };
+    case 'blur': (el as HTMLElement).blur?.(); return { value: null };
+    case 'scrollIntoView': el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior }); return { value: null };
+    case 'selectText': {
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) { el.focus(); el.select(); }
+      else { const range = document.createRange(); range.selectNodeContents(el); const sel = getSelection(); sel?.removeAllRanges(); sel?.addRange(range); }
+      return { value: null };
+    }
+    case 'highlight': return { value: null };
+    case 'dispatchEvent': {
+      const type = String(args.event ?? '');
+      const init = { bubbles: true, cancelable: true, composed: true, ...(args.eventInit ?? {}) };
+      const event = /^(click|dblclick|mouse\w+|contextmenu)$/.test(type) ? new MouseEvent(type, init) : /^key/.test(type) ? new KeyboardEvent(type, init) : /^(focus|blur|focusin|focusout)$/.test(type) ? new FocusEvent(type, init) : /^(input|beforeinput)$/.test(type) ? new InputEvent(type, init) : new CustomEvent(type, init);
+      el.dispatchEvent(event);
+      return { value: null };
+    }
+  }
+  return { error: { code: 'invalid_args', message: `unknown locator query ${op}` } };
+}
+
+export const api = { locatorQuery, check, resolve, resolveUpload, fileSelectionCount, pointInfo, focus, readValue, fill, isChecked, select, caretToEnd, actionTarget, clearActionTarget, activity, contentProbe, closedShadowCandidates, adoptShadowRoot, frameProbe, frameElement, clearFrameProbe, aria, observeFrame, visibleDom, readElement, find, findByQuery, elementAt, annotate, unannotate, armClickProbe, readClickProbe, domClick, readText, secretValues };
 export type PageApi = typeof api;
 
 (globalThis as any)[PAGE_GLOBAL] = api;

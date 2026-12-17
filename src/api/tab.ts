@@ -25,7 +25,11 @@ export type { Target } from '../shared/page-contract.js';
 
 export type ActAction = 'click' | 'dblclick' | 'hover' | 'focus' | 'fill' | 'type' | 'press' | 'select' | 'check' | 'uncheck' | 'upload' | 'drag' | 'scroll' | 'back' | 'forward' | 'reload';
 
-export interface ActOptions { target?: Target; action: ActAction; value?: string; files?: string[]; to?: Target; direction?: 'up' | 'down' | 'left' | 'right'; amount?: number; timeoutMs?: number; settleMs?: number; /** click only. `dom` runs HTMLElement.click() and sends no mouse event. Default is a real mouse event. */ method?: 'cdp' | 'dom' }
+export interface ActOptions { target?: Target; action: ActAction; value?: string; files?: string[]; to?: Target; direction?: 'up' | 'down' | 'left' | 'right'; amount?: number; timeoutMs?: number; settleMs?: number; /** click only. `dom` runs HTMLElement.click() and sends no mouse event. Default is a real mouse event. */ method?: 'cdp' | 'dom';
+  button?: 'left' | 'right' | 'middle'; clickCount?: number; modifiers?: Array<'Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift'>; position?: { x: number; y: number }; force?: boolean;
+  values?: Array<string | { value?: string; label?: string; index?: number }>;
+  /** The caller chose the timeout: wait it out even when nothing matches on a page that stopped changing. */
+  explicitTimeout?: boolean }
 
 /** Input delivery and control verification are separate from completion of the site's task. */
 export interface ActionOutcome {
@@ -55,6 +59,8 @@ export interface ActionOutcome {
   download?: { tab: string; afterSequence: number; started: Array<{ seq: number; guid?: string; url: string; suggestedFilename: string }> };
   /** Present when the action used DOM activation or a native control setter. */
   method?: 'dom';
+  /** Where the time went: resolving the target, sending input, waiting for the page to settle. */
+  timings?: { resolveMs: number; actionMs: number; settleMs: number };
 }
 
 export interface ObserveOptions {
@@ -109,7 +115,7 @@ export interface ImageValue { __image: true; mimeType: string; base64: string }
 
 
 export class Tab {
-  /** A Tab owns the page object bound to its identity; `bound` lets an adapter pass an existing page. */
+  /** A Tab owns the page object bound to its identity; `bound` passes an existing page. */
   /** `id` is the stable backend page handle; `tabId` is the numeric backend id when claimed from a user tab. */
   readonly tabId?: number;
   constructor(private readonly initialId: string, private readonly ctx: SessionContext, private readonly bound?: RuntimePage, tabId?: number) { this.tabId = tabId; }
@@ -118,7 +124,7 @@ export class Tab {
   private closed = false;
 
   /** Run `fn` on this tab's own page object. Operations are serialized per tab, never across tabs. */
-  async use<T>(fn: (page: RuntimePage) => Promise<T>): Promise<T> {
+  async use<T>(fn: (page: RuntimePage) => Promise<T>, opts: { read?: boolean } = {}): Promise<T> {
     const state = this.ctx.state;
     const prev = state.tabLocks.get(this.id) ?? Promise.resolve();
     let release!: () => void;
@@ -131,7 +137,12 @@ export class Tab {
       const flagged = state.attention.get(this.id);
       if (flagged && flagged.atRun !== (state.js?.runs ?? 0)) this.ctx.rt.clearAttention(this.ctx.sessionId, this.id, this.tabId);
       // Before the operation: it may submit, navigate or close, and the result is redacted only when the js call ends.
-      await this.ctx.rt.scanSecrets(this.ctx.sessionId, page);
+      // A read does not move the page on, so back-to-back reads (expect polling, locator reads) share one recent scan.
+      const scanned = state.secretScans.get(this.id) ?? 0;
+      if (!opts.read || Date.now() - scanned > 1000) {
+        await this.ctx.rt.scanSecrets(this.ctx.sessionId, page);
+        state.secretScans.set(this.id, Date.now());
+      }
       return await fn(page);
     } finally { release(); }
   }
@@ -444,7 +455,8 @@ export class Tab {
           opts = { ...opts, target: { x: vp.x, y: vp.y } };
         }
         if (!opts.target) throw new ActionError('missing_target', `action "${action}" needs a target`, 'Pass a target: a {ref} from observe, or a selector/role+name/label/text/testid.');
-        const r = await page.act({ kind: action, target: opts.target as Record<string, unknown>, value: opts.value, files: opts.files, to: opts.to as Record<string, unknown> | undefined, direction: opts.direction, amount: opts.amount, timeoutMs: opts.timeoutMs, settleMs: opts.settleMs, cursor: this.ctx.rt.cursorEnabled, ...(opts.method ? { method: opts.method } : {}) });
+        const r = await page.act({ kind: action, target: opts.target as Record<string, unknown>, value: opts.value, files: opts.files, to: opts.to as Record<string, unknown> | undefined, direction: opts.direction, amount: opts.amount, timeoutMs: opts.timeoutMs, settleMs: opts.settleMs, cursor: this.ctx.rt.cursorEnabled, ...(opts.method ? { method: opts.method } : {}),
+          ...(opts.button && { button: opts.button }), ...(opts.clickCount && { clickCount: opts.clickCount }), ...(opts.modifiers?.length && { modifiers: opts.modifiers }), ...(opts.position && { position: opts.position }), ...(opts.force && { force: true }), ...(opts.values?.length && { values: opts.values }), ...(opts.explicitTimeout !== undefined && { explicitTimeout: opts.explicitTimeout }) });
         if (capture) await this.harvest(page);
         if (r.navigated || r.effect === 'navigated') await this.checkDocumentOn(page);
         if (r.ref) this.rememberRefs([r.ref], frameSteps(opts.target.frame));
@@ -469,6 +481,7 @@ export class Tab {
           ...(r.openedTabs?.length ? { openedTabs: r.openedTabs.map(({ page, tabId, url, title, pending }) => ({ ...(page && { tab: page }), tabId, url, title, ...(pending && { pending }) })) } : {}),
           ...(r.download ? { download: { ...r.download, tab: this.id } } : {}),
           ...(['click', 'fill', 'select'].includes(action) && r.method === 'dom' ? { method: 'dom' as const } : {}),
+          ...(r.timings && { timings: r.timings }),
         };
       } catch (err) {
         if (err instanceof ActionError) throw err;
@@ -534,7 +547,7 @@ export class Tab {
   /** Native CDP on this Tab's shared debugger attachment. Parameters are not rewritten. */
   readonly cdp = {
     send: async (method: string, params: Record<string, unknown> = {}, target?: { frameId: string }): Promise<unknown> => this.use(page => page.cdp(method, params, target)),
-    watch: async (event: string, options?: StreamOptions) => this.use(async page => watch(this.ctx, 'cdp', event, options, this.id, {session: page.session, surface: page.surface})),
+    watch: async (event: string, options?: StreamOptions) => this.use(async page => watch(this.ctx, 'cdp', event, options, this.id, { session: page.session })),
   };
 
   /** Native alert/confirm/prompt dialogs block the page; commands fail with `dialog_open` until answered. */
@@ -550,7 +563,7 @@ export class Tab {
       if (!this.ctx.rt.hasFeature('streams')) throw new ActionError('capability_unavailable', 'This console cursor interface needs an extension with streams support.', 'Update the extension; other browser operations remain available.');
       return this.use(p => p.consoleLogs(opts));
     },
-    watch: async (options?: StreamOptions) => this.use(async page => watch(this.ctx, 'console', undefined, options, this.id, {session: page.session, surface: page.surface})),
+    watch: async (options?: StreamOptions) => this.use(async page => watch(this.ctx, 'console', undefined, options, this.id, { session: page.session })),
   };
 
   readonly network = {
@@ -567,15 +580,11 @@ export class Tab {
       return networkDetail(entry, opts);
     }),
     /**
-     * Cursor-paged read: pass `afterSequence` from the previous result to get only new requests. Returns network rows
-     * only; endpoint candidates come from the explicit `recon.discover(tab)` (not a hidden side effect of reading).
+     * Cursor-paged read: pass `afterSequence` from the previous result to get only new requests. Returns network rows.
      */
     read: async (opts: { pattern?: string; limit?: number; includeStatic?: boolean; afterSequence?: number } = {}): Promise<{ cursor: number; entries: unknown[]; hasMore: boolean }> => this.use(async (p) => {
       await this.harvest(p);
-      let log = this.ctx.state.netLog.get(this.id);
-      // Interactive tabs use CDP capture as the authoritative log. Adapter tabs are not armed by default,
-      // so they may fall back to Performance entries when their capture is empty.
-      if ((!log || !log.entries.length) && p.surface === 'adapter') { this.logNetwork(await p.networkRequests(opts.includeStatic ?? false).catch(() => []) as Array<Record<string, unknown>>); log = this.ctx.state.netLog.get(this.id)!; }
+      const log = this.ctx.state.netLog.get(this.id);
       const after = opts.afterSequence ?? 0;
       const matching = (log?.entries ?? []).filter((e) => e.seq > after && (!opts.pattern || String(e.url ?? e.name ?? '').includes(opts.pattern)));
       const limit = opts.limit ?? 100;
@@ -585,7 +594,7 @@ export class Tab {
   };
   async cookies(domain: string): Promise<unknown[]> { return this.use((p) => p.getCookies({ domain })); }
   /**
-   * Read one cookie's value at run time — useful for per-request tokens an adapter needs (csrf/ct0/
+   * Read one cookie's value at run time — useful for per-request tokens a site request needs (csrf/ct0/
    * csrftoken/XSRF-TOKEN). Defaults to the current page's host. Returns undefined when the cookie is absent.
    */
   async cookie(name: string, opts: { domain?: string } = {}): Promise<string | undefined> {

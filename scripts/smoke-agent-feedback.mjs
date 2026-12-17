@@ -118,7 +118,7 @@ try {
       return result;
     } };
     const session = `feedback-${tabId}`;
-    const transport = await createExtensionPage(bridge, { session, surface: 'browser', page: String(tabId) });
+    const transport = await createExtensionPage(bridge, { session, page: String(tabId) });
     return { page, tab: new Tab(String(tabId), { rt, sessionId: session, state: rt.session(session) }, transport) };
   };
 

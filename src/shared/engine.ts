@@ -92,11 +92,12 @@ export function fallbackSelector(t: ActTarget): string | null {
   return null;
 }
 
-/** Normalize `target.frame` into ordered steps (outermost first); accepts arrays and Codex's `a >> internal:control=enter-frame >> b`. */
+/** Normalize `target.frame` into ordered steps (outermost first); accepts arrays and Playwright's `a >> internal:control=enter-frame >> b`. */
 export function frameSteps(frame: FrameStep | FrameStep[] | undefined): FrameStep[] {
   if (frame === undefined) return [];
   const list = Array.isArray(frame) ? frame : [frame];
-  return list.flatMap((f) => (typeof f === 'string' ? f.split(/\s*>>\s*(?:internal:control=enter-frame\s*>>\s*)?/).filter(Boolean).map((p) => (/^\d+$/.test(p) ? Number(p) : p)) : [f]));
+  // A step is one selector for an iframe element and may itself chain (`iframe >> nth=0`); only enter-frame separates steps.
+  return list.flatMap((f) => (typeof f === 'string' ? f.split(/\s*>>\s*internal:control=enter-frame\s*>>\s*/).filter(Boolean).map((p) => (/^\d+$/.test(p) ? Number(p) : p)) : [f]));
 }
 
 const WRITE_KINDS = new Set(['click', 'dblclick', 'fill', 'type', 'press', 'check', 'uncheck', 'select', 'upload', 'drag']);
@@ -208,8 +209,17 @@ async function conclude(io: ActIO, base: ActResult, before: Activity, actionStar
   if (!settled.quiet) Object.assign(base, { settled: false, pendingRequests: settled.pendingRequests });
 }
 
-async function mouse(io: ActIO, type: 'mouseMoved' | 'mousePressed' | 'mouseReleased', x: number, y: number, clickCount = 0, button: 'left' | 'none' = 'left'): Promise<void> {
-  await io.cdp('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : button, clickCount, buttons: type === 'mousePressed' ? 1 : 0 });
+const BUTTONS = { left: 1, right: 2, middle: 4, none: 0 } as const;
+async function mouse(io: ActIO, type: 'mouseMoved' | 'mousePressed' | 'mouseReleased', x: number, y: number, clickCount = 0, button: 'left' | 'right' | 'middle' | 'none' = 'left', modifiers = 0): Promise<void> {
+  await io.cdp('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : button, clickCount, buttons: type === 'mousePressed' ? BUTTONS[button] : 0, modifiers });
+}
+/** Playwright modifier names → the CDP bitmask (ControlOrMeta is Meta on macOS). */
+export function modifierMask(modifiers: ActSpec['modifiers'] = []): number {
+  const g = globalThis as { process?: { platform?: string }; navigator?: { platform?: string } };
+  const mac = g.process?.platform === 'darwin' || /Mac/.test(g.navigator?.platform ?? '');
+  let mask = 0;
+  for (const m of modifiers) mask |= m === 'Alt' ? 1 : m === 'Control' ? 2 : m === 'Meta' ? 4 : m === 'Shift' ? 8 : m === 'ControlOrMeta' ? (mac ? 4 : 2) : 0;
+  return mask;
 }
 async function key(io: ActIO, spec: string): Promise<void> {
   const { def, modifiers } = parseKey(spec);
@@ -232,9 +242,9 @@ async function resolve(io: ActIO, spec: ActSpec, target: ActTarget, timeoutMs: n
   let quietMiss = false;
   for (;;) {
     for (const align of spec.force ? [ALIGNMENTS[0]] : ALIGNMENTS) {
-      const res = await io.call('resolve', { selector, fallback, strict, states, align, ...semanticName(target) }, timeoutMs + 2000) as ResolveOutcome;
+      const res = await io.call('resolve', { selector, fallback, strict, states, align, ...semanticName(target), ...(spec.position && target === spec.target && { position: spec.position }) }, timeoutMs + 2000) as ResolveOutcome;
       if ('ok' in res && res.ok) {
-        if (res.hit === 'other' && !spec.force) { last = { error: { code: 'intercepted', message: `${res.blocker ?? 'another element'} intercepts the ${spec.kind} point`, hint: 'Dismiss the overlay or use a different target from tab_find.' }, retry: true }; continue; }
+        if (res.hit === 'other' && !spec.force) { last = { error: { code: 'intercepted', message: `${res.blocker ?? 'another element'} intercepts the ${spec.kind} point`, hint: 'Close or wait out the element on top (a dialog, banner or overlay), or target the control that is on top.' }, retry: true }; continue; }
         return res;
       }
       const fail = res as Exclude<ResolveOutcome, Resolved>;
@@ -254,7 +264,7 @@ async function resolve(io: ActIO, spec: ActSpec, target: ActTarget, timeoutMs: n
     await new Promise((s) => setTimeout(s, 100));
   }
   const e = last?.error ?? { code: 'timeout', message: 'target did not become actionable' };
-  const hint = quietMiss ? `Nothing matched and the page had not changed for ${NOT_FOUND_QUIET_MS / 1000} s, so this did not wait the full timeout. Observe again for the right target; if it renders later (a lazy panel, a timer), pass timeoutMs to wait for it.${e.hint ? ` ${e.hint}` : ''}` : e.hint;
+  const hint = quietMiss ? `Nothing matched and the page had not changed for ${NOT_FOUND_QUIET_MS / 1000} s, so this did not wait the full timeout. Take a snapshot to find the right target; if it renders later (a lazy panel, a timer), pass a larger { timeout } to wait for it.${e.hint ? ` ${e.hint}` : ''}` : e.hint;
   throw new ActError(e.code, `${e.message} (waited ${Date.now() - started}ms)`, hint, e.candidates ? { candidates: e.candidates } : undefined);
 }
 
@@ -284,10 +294,12 @@ async function performAction(io: ActIO, spec: ActSpec): Promise<ActResult> {
     case 'hover': await mouse(io, 'mouseMoved', r.x, r.y); break;
     case 'focus': { const f = await focus(); if (f !== 'done') throw new ActError('action_failed', `focus: ${f}`); break; }
     case 'click': case 'dblclick': {
-      const count = spec.kind === 'dblclick' ? 2 : 1;
+      const count = spec.clickCount ?? (spec.kind === 'dblclick' ? 2 : 1);
+      const button = spec.button ?? 'left';
+      const mods = modifierMask(spec.modifiers);
       await io.call('armClickProbe');
-      await mouse(io, 'mouseMoved', r.x, r.y);
-      for (let i = 1; i <= count; i++) { await mouse(io, 'mousePressed', r.x, r.y, i); await mouse(io, 'mouseReleased', r.x, r.y, i); }
+      await mouse(io, 'mouseMoved', r.x, r.y, 0, 'none', mods);
+      for (let i = 1; i <= count; i++) { await mouse(io, 'mousePressed', r.x, r.y, i, button, mods); await mouse(io, 'mouseReleased', r.x, r.y, i, button, mods); }
       // A destroyed execution context is retried in a fresh world, where this probe reads 0. Navigation is the delivery signal for that case.
       let landed = false;
       try { landed = Boolean(await io.call('readClickProbe', undefined, 1500)); } catch { landed = false; }
@@ -297,8 +309,8 @@ async function performAction(io: ActIO, spec: ActSpec): Promise<ActResult> {
       }
       if (!landed) {
         const hint = spec.kind === 'click'
-          ? 'Retry this same target once with method:"dom" only when the event was not delivered or the element has no box. method:"dom" runs HTMLElement.click() and sends no mouse event. Do not send it after a click that already returned ok.'
-          : 'Observe and retry this double-click. method:"dom" is only for a single click.';
+          ? 'Retry once. If it is not delivered again, await locator.dispatchEvent("click") runs the element\'s click handlers without a mouse event; never send it after a click that was delivered.'
+          : 'Take a snapshot and retry the double-click.';
         throw new ActError('not_delivered', 'the click did not reach the page — no pointerdown or mousedown fired', hint);
       }
       break;
@@ -344,9 +356,9 @@ async function performAction(io: ActIO, spec: ActSpec): Promise<ActResult> {
     }
     case 'select': {
       if (!r.isSelect) throw new ActError('not_a_select', 'target is not a <select>; click it and choose the option like a user');
-      if (!spec.value) throw new ActError('invalid_args', 'action "select" needs a non-empty option label or value.');
-      const res = await io.call('select', { value: spec.value }) as SelectResult;
-      if (res.error) throw new ActError(res.error === 'optionsnotfound' ? 'option_not_found' : res.error, res.error === 'optionsnotfound' ? `no option matches "${spec.value}"` : res.error, undefined, res.available ? { available: res.available } : undefined);
+      if (!spec.value && !spec.values?.length) throw new ActError('invalid_args', 'action "select" needs a non-empty option label or value.');
+      const res = await io.call('select', spec.values?.length ? { values: spec.values } : { value: spec.value }) as SelectResult;
+      if (res.error) throw new ActError(res.error === 'optionsnotfound' ? 'option_not_found' : res.error, res.error === 'optionsnotfound' ? `no option matches ${JSON.stringify(spec.values ?? spec.value)}` : res.error, res.available ? `Options: ${res.available.map(a => JSON.stringify(a)).join(', ')}` : undefined, res.available ? { available: res.available } : undefined);
       Object.assign(base, { method: 'dom', selected: res.selected });
       break;
     }

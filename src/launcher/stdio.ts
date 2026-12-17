@@ -1,6 +1,6 @@
 /**
  * stdio launcher for local MCP hosts (Claude Code, Cursor, Codex, …).
- * Proxies to the Chrome-spawned host. Browser and site-adapter commands share that runtime.
+ * Proxies to the Chrome-spawned host, which owns the runtime.
  */
 import type { Client } from '@modelcontextprotocol/client';
 import { Server } from '@modelcontextprotocol/server';

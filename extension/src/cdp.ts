@@ -368,7 +368,7 @@ async function attachNow(tabId: number, aggressiveRetry: boolean): Promise<void>
   // awaits above) so it wins over the onDetach handler's delete, which fires
   // while those awaits yield to the event loop.
   if (!preservedNetworkCapture && aggressiveRetry) {
-    // Browser tabs capture requests from attachment onward. Adapter tabs opt in explicitly.
+    // Browser tabs capture requests from attachment onward.
     try { await sendDebuggerCommand({ tabId }, 'Network.enable'); networkCaptures.set(tabId, { patterns: [], entries: [], requestToIndex: new Map() }); } catch { /* next start-capture arms it */ }
   }
   if (preservedNetworkCapture) {

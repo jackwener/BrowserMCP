@@ -11,12 +11,23 @@ import { chromium } from 'playwright-core';
 import { Client } from '@modelcontextprotocol/client';
 import { ExtensionBridge } from '../dist/src/host/bridge.js';
 import { NativeChannel, FrameDecoder, encodeFrame } from '../dist/src/host/native-messaging.js';
-import { BUILTIN_ADAPTERS_DIR } from '../dist/src/lib/sources.js';
 import { Runtime } from '../dist/src/runtime/runtime.js';
 import { startIpcServer } from '../dist/src/host/ipc.js';
 import { connectSocket, probeSocket, attachSocket } from '../dist/src/host/socket.js';
 import { PROTOCOL_REVISION } from '../dist/src/protocol.js';
-import { timeline, searchUrl } from '../tests/fixtures/twitter-search.mjs';
+
+/** browser_run_code result: markdown text ("### Result\n<value>" or "### Error\n<message>…(code: X)") plus _meta['browsermcp/result']. */
+function runResult(r) {
+  const text = r.content.filter(c => c.type === 'text').map(c => c.text).join('\n');
+  const section = name => new RegExp(`^### ${name}\\n([\\s\\S]*?)(?=\\n\\n### |$(?![\\s\\S]))`, 'm').exec(text)?.[1];
+  const raw = section('Result');
+  let value = raw;
+  if (raw !== undefined) { try { value = JSON.parse(raw); } catch { /* a string result stays raw */ } }
+  const errorText = section('Error');
+  const meta = r._meta?.['browsermcp/result'];
+  const error = errorText === undefined ? meta?.error : { code: /\(code: ([\w-]+)\)/.exec(errorText)?.[1] ?? meta?.error?.code, message: errorText.split(/\n\nHint: |\n\(code: /)[0] };
+  return { text, value, error, isError: Boolean(r.isError), meta };
+}
 
 const scratch = await mkdtemp(join(tmpdir(), 'browsermcp-native-smoke-'));
 const ext = join(scratch, 'extension');
@@ -72,134 +83,145 @@ try {
   const bridge = new ExtensionBridge(channel);
   incoming.write(encodeFrame({ type: 'hello', browserId: 'native-smoke-browser', extensionVersion: 'smoke', protocolRevision: PROTOCOL_REVISION,
     features: ['chrome-api', 'streams', 'extension-logs', 'page-evaluate', 'cdp', 'console', 'frames', 'network', 'dialogs'] }));
-  const runtime = new Runtime({ bridge, sources: [{ dir: BUILTIN_ADAPTERS_DIR, kind: 'builtin' }] });
+  const runtime = new Runtime({ bridge });
   session = await startIpcServer(runtime, { version: 'native-smoke', probe: async () => ({ browserId: bridge.browserId, extensionResponsive: await bridge.probe() }) });
   const ct = await connectSocket(session.endpoint);
   client = new Client({ name: 'native-smoke', version: '1' }, { capabilities: {} });
   await probeSocket(ct);
   attachSocket(ct);
   await client.connect(ct);
-  const call = async (name, args = {}, failure = false) => {
+  const tool = async (name, args = {}, failure = false) => {
     const r = await client.callTool({ name, arguments: args });
-    const raw = r.content.find(v => v.type === 'text')?.text;
-    let parsed; try { parsed = JSON.parse(raw); } catch { parsed = raw; }
-    assert.equal(Boolean(r.isError), failure, `${name}: ${raw}`);
-    return parsed;
+    const text = r.content.filter(v => v.type === 'text').map(v => v.text).join('\n');
+    assert.equal(Boolean(r.isError), failure, `${name}: ${text}`);
+    return text;
   };
-  const js = async (code, failure = false) => { const r = await call('js', { code }, failure); return failure ? r.error : r.value; };
+  /** browser_run_code: the parsed result (value / error / changes), asserting success or failure. */
+  const run = async (code, failure = false, args = {}) => {
+    const r = runResult(await client.callTool({ name: 'browser_run_code', arguments: { code, ...args } }));
+    assert.equal(r.isError, failure, `browser_run_code: ${code}\n${r.text}`);
+    return r;
+  };
+  const js = async (code, failure = false) => { const r = await run(code, failure); return failure ? r.error : r.value; };
+  // Tab ownership (agent vs user) is not part of the agent API; read it from the extension's session tab list.
+  const sessionTabs = async () => (await bridge.send('tabs', { op: 'list', session: `mcp:${[...runtime.sessions.keys()][0]}` })).data;
   const before = await worker.evaluate(() => chrome.tabs.query({}));
   const attachedBefore = await worker.evaluate(() => chrome.debugger.getTargets().then(ts => ts.filter(t => t.attached).map(t => t.id).sort()));
-  assert.equal((await js('let nativeTabs = await browser.chrome.call("tabs.query", [{}]); nativeTabs.length')), before.length);
+  assert.equal((await js('let nativeTabs = await chrome.call("tabs.query", [{}]); nativeTabs.length')), before.length);
   assert.deepEqual(await worker.evaluate(() => chrome.debugger.getTargets().then(ts => ts.filter(t => t.attached).map(t => t.id).sort())), attachedBefore);
   assert.equal((await worker.evaluate(() => chrome.tabs.query({}))).length, before.length);
-  assert.equal((await js('await browser.tabs.list()')).length, 0);
-  assert((await call('docs_get', { name: 'api-reference', member: 'browser.chrome' })).includes('StreamOptions'));
-  assert.equal((await js('await browser.chrome.describe("tabs.query")')).available, true);
-  assert.equal((await js('await browser.chrome.describe("bookmarks.getTree")')).available, false);
-  await js(`let tabEvents = await browser.chrome.watch('tabs.onCreated'); let created = await browser.chrome.call('tabs.create', [{url:${JSON.stringify(url)},active:false}]); let tab = await browser.tabs.get(String(created.id));`);
+  assert.equal(await js('context.pages().length'), 0);
+  assert((await tool('browser_docs', { topic: 'api', member: 'chrome.watch' })).includes('capacity'));
+  assert((await tool('browser_docs', { topic: 'api', member: 'chrome' })).includes('describe'));
+  assert.equal((await js('await chrome.describe("tabs.query")')).available, true);
+  assert.equal((await js('await chrome.describe("bookmarks.getTree")')).available, false);
+  await js(`let tabEvents = await chrome.watch('tabs.onCreated'); let created = await chrome.call('tabs.create', [{url:${JSON.stringify(url)},active:false}]); created.id`);
   assert((await js('await tabEvents.read()')).entries.some(e => e.args[0].id));
-  assert.equal((await js('await browser.tabs.list()'))[0].origin, 'agent');
-  await js("await tab.expect({text:'Ready'})");
-  assert.equal(await js('await tab.evaluate(({add}) => window.mainWorldMarker + add, {arg:{add:8}})'), 50);
-  await js("await tab.evaluate(() => { document.querySelector('h1').textContent = 'Changed'; }); await tab.expect({text:'Changed'})");
+  // A tab the agent created through chrome.* joins this session as one of its pages.
+  const createdId = await js('created.id');
+  assert.equal((await sessionTabs()).find(t => t.tabId === createdId)?.origin, 'agent');
+  assert.equal(await js('let tab = context.pages().find(p => p._id === String(created.id)); context.pages().length'), 1);
+  await js("await expect(tab.getByText('Ready')).toBeVisible()");
+  assert.equal(await js('await tab.evaluate(({add}) => window.mainWorldMarker + add, {add:8})'), 50);
+  await js("await tab.evaluate(() => { document.querySelector('h1').textContent = 'Changed'; }); await expect(tab.getByText('Changed')).toBeVisible()");
   assert.equal(await js('await tab.evaluate("window.statementValue = 9; window.statementValue")'), 9);
   assert.equal((await js('await tab.evaluate(() => 1n)', true)).code, 'result_not_serializable');
-  const tree = await js('await tab.cdp.send("DOM.getDocument", {})');
+  await js('let cdp = await context.newCDPSession(tab);');
+  const tree = await js('await cdp.send("DOM.getDocument", {})');
   assert(tree.root.nodeId);
-  const evaluated = await js('await tab.cdp.send("Runtime.evaluate", {expression:"6*7",returnByValue:true})');
+  const evaluated = await js('await cdp.send("Runtime.evaluate", {expression:"6*7",returnByValue:true})');
   assert.equal(evaluated.result.value, 42);
-  assert.equal((await js('await tab.cdp.send("Runtime.disable", {})', true)).code, 'runtime_state_conflict');
-  await js('let consoleEvents = await tab.console.watch({capacity:2}); let protocolEvents = await tab.cdp.watch("Runtime.consoleAPICalled");');
+  assert.equal((await js('await cdp.send("Runtime.disable", {})', true)).code, 'runtime_state_conflict');
   await js('await tab.evaluate(() => { console.warn("one"); console.warn("two"); console.error("three"); });');
-  const logs = await js('await consoleEvents.read()');
-  assert.equal(logs.dropped, 1); assert.equal(logs.entries.length, 2);
-  assert((await js('await protocolEvents.read()')).entries.length >= 3);
-  assert((await js('await tab.console.read({levels:["error"]})')).entries.some(e => e.message === 'three'));
-  assert.equal((await js('await consoleEvents.read()')).entries.length, 0);
-  await js('let extensionEvents = await browser.logs.watch();');
-  await worker.evaluate(() => console.warn('extension-smoke-log'));
-  assert((await js('await extensionEvents.read()')).entries.some(e=>e.message==='extension-smoke-log'));
-  await js('await extensionEvents.close(); await extensionEvents.close();');
-  assert((await js('await browser.logs.read({filter:"extension-smoke-log"})')).entries.length);
+  const logs = await js('(await tab.consoleMessages()).map(m => ({type: m.type(), text: m.text()}))');
+  assert(logs.some(m => m.type === 'error' && m.text === 'three'), JSON.stringify(logs));
+  assert(logs.some(m => m.type === 'warning' && m.text === 'one'), JSON.stringify(logs));
   // Target parameters named sessionId/targetUrl must not be silently removed from native CDP calls.
-  const invalid = await js('await tab.cdp.send("DoesNotExist.test", {sessionId:"native",targetUrl:"keep"})', true);
-  assert(invalid.message.includes('DoesNotExist'));
-  // A script which starts then outlives its timeout executes once, and is not cancelled.
+  const invalid = await js('await cdp.send("DoesNotExist.test", {sessionId:"native",targetUrl:"keep"})', true);
+  assert(invalid.message.includes('DoesNotExist'), JSON.stringify(invalid));
+  // A page script which starts then outlives its call's timeout executes once, and is not cancelled. The timeout
+  // stops the JavaScript session (its variables are gone), so the page is looked up again afterwards.
   await js('await tab.evaluate(() => { window.executions = 0; })');
-  assert.equal((await js('await tab.evaluate(async () => { window.executions++; await new Promise(r=>setTimeout(r,250)); window.completed=true; }, {timeoutMs:30})', true)).code, 'command_outcome_unknown');
+  const timedOut = await run('await tab.evaluate(async () => { window.executions++; await new Promise(r=>setTimeout(r,250)); window.completed=true; })', true, { timeout_ms: 30 });
+  assert.equal(timedOut.error?.code, 'command_outcome_unknown', timedOut.text);
+  for (let i = 0; i < 100; i++) { if (JSON.parse(await tool('browser_docs', { topic: 'status' })).javascript.state === 'idle') break; await new Promise(r => setTimeout(r, 20)); }
   await new Promise(r => setTimeout(r, 350));
-  assert.deepEqual(await js('await tab.evaluate(() => ({n:window.executions,done:window.completed}))'), {n:1,done:true});
+  assert.deepEqual(await js(`let tab = context.pages().find(p => p._id === ${JSON.stringify(String(createdId))}); await tab.evaluate(() => ({n:window.executions,done:window.completed}))`), {n:1,done:true});
   // Existing user tabs keep their origin even when moved by a native API call.
   const userId = before[0].id;
-  await js(`let borrowed = await browser.user.claimTab({tabId:${userId}}); await browser.chrome.call('windows.create',[{tabId:${userId},focused:false}]);`);
-  assert.equal((await js('await browser.tabs.list()')).find(t => t.tabId === userId).origin, 'user');
-  assert.equal(await js(`await borrowed.evaluate(async url => { const opened = window.open(url); await new Promise(r=>setTimeout(r,100)); return Boolean(opened); }, {arg:${JSON.stringify(url)}})`), true);
-  await js(`let popupTab = (await browser.tabs.list()).find(t=>t.tabId!==created.id && t.tabId!==borrowed.tabId);
-    if (!popupTab || popupTab.origin!=='agent') throw new Error('Script popup was not attributed');
-    await browser.chrome.call('tabs.remove',[popupTab.tabId]);`);
-  await call('js_reset');
-  for (let i = 0; i < 100; i++) { if ((await call('doctor')).javascript.state === 'idle') break; await new Promise(r => setTimeout(r, 20)); }
-  assert.equal(await js('typeof consoleEvents'), 'undefined');
+  await js(`let borrowed = await user.claim({tabId:${userId}}); await chrome.call('windows.create',[{tabId:${userId},focused:false}]);`);
+  assert.equal((await sessionTabs()).find(t => t.tabId === userId).origin, 'user');
+  assert.equal(await js(`await borrowed.evaluate(async url => { const opened = window.open(url); await new Promise(r=>setTimeout(r,100)); return Boolean(opened); }, ${JSON.stringify(url)})`), true);
+  const popupTab = (await sessionTabs()).find(t => t.tabId !== createdId && t.tabId !== userId);
+  assert.equal(popupTab?.origin, 'agent', 'Script popup was not attributed');
+  await js(`await chrome.call('tabs.remove',[${popupTab.tabId}]);`);
+  assert.equal(await tool('browser_run_code', { code: '', reset: true }), 'JavaScript session reset.');
+  for (let i = 0; i < 100; i++) { if (JSON.parse(await tool('browser_docs', { topic: 'status' })).javascript.state === 'idle') break; await new Promise(r => setTimeout(r, 20)); }
+  assert.equal(await js('typeof tabEvents'), 'undefined');
   for (const streamId of streamIds) {
     const read = await bridge.send('stream-read', {session:`mcp:${[...runtime.sessions.keys()][0]}`, streamId});
     assert.equal(read.data.closed, true);
     assert.equal(read.data.reset, true);
   }
-  assert.equal((await js('await browser.tabs.list()')).length, 2);
-  await js(`let win = await browser.chrome.call('windows.create',[{url:[${JSON.stringify(url)},${JSON.stringify(url)}],focused:false}]);
-    let duplicate = await browser.chrome.call('tabs.duplicate',[win.tabs[0].id]);
-    let closing = await browser.tabs.get(String(duplicate.id));
-    await browser.chrome.call('tabs.remove',[[duplicate.id]]);`);
-  assert.equal((await js('await closing.evaluate("1")', true)).code, 'stale_page');
-  assert.equal((await js('await browser.tabs.list()')).length, 4);
-  const kept = await js(`let kept = await browser.chrome.call('tabs.create',[{url:${JSON.stringify(url)},active:false}]);
-    await browser.chrome.call('tabs.update',[kept.id,{muted:true}]);
-    let group = await browser.chrome.call('tabs.group',[{tabIds:[kept.id]}]);
+  assert.equal(await js('context.pages().length'), 2);
+  await js(`let win = await chrome.call('windows.create',[{url:[${JSON.stringify(url)},${JSON.stringify(url)}],focused:false}]);
+    let duplicate = await chrome.call('tabs.duplicate',[win.tabs[0].id]); duplicate.id`);
+  await js(`let closing = context.pages().find(p => p._id === String(duplicate.id));
+    await chrome.call('tabs.remove',[[duplicate.id]]);`);
+  // The next call's prelude sees the tab gone: the Page reports closed, as in Playwright.
+  assert.equal((await js('await closing.evaluate("1")', true)).code, 'page_closed');
+  assert.equal(await js('context.pages().length'), 4);
+  const kept = await js(`let kept = await chrome.call('tabs.create',[{url:${JSON.stringify(url)},active:false}]);
+    await chrome.call('tabs.update',[kept.id,{muted:true}]);
+    let group = await chrome.call('tabs.group',[{tabIds:[kept.id]}]);
     ({id:kept.id,group})`);
-  const finalized = await call('session_finish', {keep:[{tab:String(kept.id),status:'deliverable'}]});
-  assert.deepEqual(finalized.failed, []);
-  assert.equal(finalized.closed.length, 3);
+  const finalized = await js(`await session.finish({keep:[{page:String(kept.id), as:'deliverable'}]})`);
+  assert.equal(finalized.failed, undefined, JSON.stringify(finalized));
+  assert.equal(finalized.closed, 3, JSON.stringify(finalized));
   const keptNative = await worker.evaluate(id => chrome.tabs.get(id), kept.id);
   assert.equal(keptNative.groupId, kept.group);
   assert.equal(keptNative.mutedInfo.muted, true);
   assert(await worker.evaluate(id => chrome.tabs.get(id), userId));
   // Failed native mutations must not change cleanup; successful organization survives it.
-  const groupRef = await js('await browser.chrome.describe("tabGroups.update")');
+  const groupRef = await js('await chrome.describe("tabGroups.update")');
   assert.equal(groupRef.parameters.groupId, undefined);
   assert.equal(groupRef.resultFields['title?'], 'string');
-  // Each js result reports the tabs it opened or closed and HTTP failures of their documents.
-  const probe = await call('js', { code: `let probe = await browser.tabs.new(${JSON.stringify(url + 'denied')}); probe.id` });
-  assert.deepEqual(probe.changes?.opened?.map(t => t.tab), [probe.value], JSON.stringify(probe));
-  assert.deepEqual(probe.changes?.issues?.map(i => `${i.tab}:${i.code}:${i.status}`), [`${probe.value}:blocked:403`], JSON.stringify(probe));
-  const closing = await call('js', { code: 'await probe.close(); 1' });
-  assert.deepEqual(closing.changes?.closed, [probe.value], JSON.stringify(closing));
-  assert.equal((await call('js', { code: '1' })).changes, undefined, 'a call without side effects reports no changes');
-  await js(`let temporary = await browser.tabs.new(${JSON.stringify(url)});
-    let temporaryId = (await browser.tabs.list()).find(t=>t.id===temporary.id).tabId;
-    let temporaryGroup = (await browser.chrome.call('tabs.get',[temporaryId])).groupId;`);
-  assert.equal((await js("await browser.chrome.call('tabGroups.update',[temporaryGroup,{color:'invalid'}])", true)).code, 'chrome_api_error');
-  assert.equal((await js("await browser.chrome.call('tabs.update',[temporaryId,{muted:'invalid'}])", true)).code, 'chrome_api_error');
-  await js("await browser.nameSession('Still temporary')");
-  assert.equal(await js("(await browser.chrome.call('tabGroups.get',[temporaryGroup])).title"), 'Still temporary');
+  // Each call reports (in _meta) the tabs it opened or closed and HTTP failures of their documents.
+  const probe = await run(`let probe = await context.newPage(); await probe.goto(${JSON.stringify(url + 'denied')}); probe.url()`);
+  const probeTab = probe.meta?.changes?.opened?.[0]?.tab;
+  assert.equal(probe.meta?.changes?.opened?.length, 1, probe.text);
+  assert.deepEqual(probe.meta?.changes?.issues?.map(i => `${i.tab}:${i.code}:${i.status}`), [`${probeTab}:blocked:403`], JSON.stringify(probe.meta));
+  assert.match(probe.text, /### Changes\nopened:\n\s*- http:\/\/127\.0\.0\.1:\d+\/denied/);
+  const closing = await run('await probe.close(); 1');
+  assert.deepEqual(closing.meta?.changes?.closed, [probeTab], JSON.stringify(closing.meta));
+  assert.equal((await run('1')).meta?.changes, undefined, 'a call without side effects reports no changes');
+  const tabIdOf = (variable, query) => `let ${variable} = (await chrome.call('tabs.query',[{}])).find(t => t.url === ${JSON.stringify(url + query)}).id;`;
+  await js(`let temporary = await context.newPage(); await temporary.goto(${JSON.stringify(url + '?temporary')});
+    ${tabIdOf('temporaryId', '?temporary')}
+    let temporaryGroup = (await chrome.call('tabs.get',[temporaryId])).groupId;`);
+  assert.equal((await js("await chrome.call('tabGroups.update',[temporaryGroup,{color:'invalid'}])", true)).code, 'chrome_api_error');
+  assert.equal((await js("await chrome.call('tabs.update',[temporaryId,{muted:'invalid'}])", true)).code, 'chrome_api_error');
+  await js("await session.name('Still temporary')");
+  assert.equal(await js("(await chrome.call('tabGroups.get',[temporaryGroup])).title"), 'Still temporary');
   const temporaryId = await js('temporaryId');
-  await js("await browser.chrome.call('tabs.update',[temporaryId,{pinned:true}]); await temporary.release()");
+  await js("await chrome.call('tabs.update',[temporaryId,{pinned:true}]); await session.release(temporary)");
   const released = await worker.evaluate(id => chrome.tabs.get(id), temporaryId);
   assert.equal(released.groupId, -1);
   assert.equal(released.mutedInfo.muted, false);
   assert.equal(released.pinned, true);
-  await js(`let arranged = await browser.tabs.new(${JSON.stringify(url)});
-    let arrangedId = (await browser.tabs.list()).find(t=>t.id===arranged.id).tabId;
-    let arrangedGroup = (await browser.chrome.call('tabs.get',[arrangedId])).groupId;
-    await browser.chrome.call('tabGroups.update',[arrangedGroup,{title:'User research',color:'blue'}]);
-    await browser.nameSession('Next task');
-    let next = await browser.tabs.new(${JSON.stringify(url)});
-    let nextId = (await browser.tabs.list()).find(t=>t.id===next.id).tabId;`);
-  assert.equal(await js("(await browser.chrome.call('tabGroups.get',[arrangedGroup])).title"), 'User research');
-  assert.notEqual(await js("(await browser.chrome.call('tabs.get',[nextId])).groupId"), await js('arrangedGroup'));
+  await js(`let arranged = await context.newPage(); await arranged.goto(${JSON.stringify(url + '?arranged')});
+    ${tabIdOf('arrangedId', '?arranged')}
+    let arrangedGroup = (await chrome.call('tabs.get',[arrangedId])).groupId;
+    await chrome.call('tabGroups.update',[arrangedGroup,{title:'User research',color:'blue'}]);
+    await session.name('Next task');
+    let next = await context.newPage(); await next.goto(${JSON.stringify(url + '?next')});
+    ${tabIdOf('nextId', '?next')}`);
+  assert.equal(await js("(await chrome.call('tabGroups.get',[arrangedGroup])).title"), 'User research');
+  assert.notEqual(await js("(await chrome.call('tabs.get',[nextId])).groupId"), await js('arrangedGroup'));
   const arranged = await js('({id:arrangedId,group:arrangedGroup})');
-  await js("await browser.chrome.call('tabs.update',[nextId,{muted:true}])");
+  await js("await chrome.call('tabs.update',[nextId,{muted:true}])");
   const nextId = await js('nextId');
-  await js("await browser.tabs.finalize({keep:[{tab:arranged,status:'deliverable'},{tab:next,status:'deliverable'}]})");
+  await js("await session.finish({keep:[{page:arranged,as:'deliverable'},{page:next,as:'deliverable'}]})");
   const mutedDeliverable = await worker.evaluate(id => chrome.tabs.get(id), nextId);
   assert.equal(mutedDeliverable.mutedInfo.muted, true);
   assert.equal(mutedDeliverable.groupId, -1);
@@ -207,53 +229,7 @@ try {
   assert.equal(arrangedNative.groupId, arranged.group);
   assert.equal(arrangedNative.mutedInfo.muted, false);
   console.log('Passed: group descriptions, failed mutation cleanup, explicit group ownership and deliverable layout.');
-  const adapterPage = await runtime.getAdapterPage('native-smoke');
-  await adapterPage.goto(url);
-  const adapter = await runtime.toolContext(adapterPage, 'native-smoke');
-  const adapterEvents = await adapter.tab.console.watch();
-  await adapter.tab.evaluate(() => console.warn('adapter-stream'));
-  assert((await adapterEvents.read()).entries.some(e => e.message === 'adapter-stream'));
-  await adapterEvents.close();
-  await adapterPage.finalize([]);
-  // Exercise site_run with the real adapter, capture and scroll implementation.
-  // X responses are deterministic fixtures; no signed-in user profile is involved.
-  let searches = 0, requests = 0;
-  await context.route('https://x.com/**', async route => {
-    const requestUrl = new URL(route.request().url());
-    if (requestUrl.pathname === '/search') {
-      searches++;
-      const initial = JSON.stringify(searchUrl().replace('rotating-query-id', `build-${searches}`));
-      const next = JSON.stringify(searchUrl('OpenAI', 'Latest', 'page-2').replace('rotating-query-id', `build-${searches}`));
-      await route.fulfill({ contentType: 'text/html', body: `<!doctype html><title>X search fixture</title>
-        <main style="height:6000px">Search results</main><script>
-        let ready = false, sent = false;
-        fetch(${initial}).then(r=>r.json()).then(()=>{ready=true});
-        addEventListener('scroll',()=>{if(ready && !sent){sent=true;fetch(${next}).then(r=>r.json())}});
-        </script>` });
-    } else if (requestUrl.pathname.endsWith('/SearchTimeline')) {
-      requests++;
-      const variables = JSON.parse(requestUrl.searchParams.get('variables'));
-      await new Promise(resolve => setTimeout(resolve, 120));
-      await route.fulfill({ contentType: 'application/json', body: JSON.stringify(variables.cursor ? timeline(['2', '3']) : timeline(['1', '2'], 'page-2')) });
-    } else await route.fulfill({ status: 404, body: '' });
-  });
-  const searchArgs = { query: 'OpenAI', sort: 'latest', limit: 1 };
-  assert.equal((await runtime.registry.resolve('twitter', 'search')).source, 'builtin', 'Remove the user override before testing the built-in search adapter.');
-  const search = (args, failure = false) => call('site_run', { site: 'twitter', command: 'search', args: { ...searchArgs, ...args } }, failure);
-  const firstSearch = await search();
-  assert.deepEqual(firstSearch.rows.map(t => t.id), ['1']);
-  assert(firstSearch.nextCursor);
-  const continued = await search({ cursor: firstSearch.nextCursor, limit: 2 });
-  assert.deepEqual(continued.rows.map(t => t.id), ['2', '3']);
-  assert.equal(continued.nextCursor, undefined);
-  assert.deepEqual((await search({ cursor: firstSearch.nextCursor, limit: 2 })).rows, continued.rows);
-  assert.equal(searches, 1); assert.equal(requests, 2);
-  await search(); // Starting the same query again must reload, not reuse stale evidence.
-  assert.equal(searches, 2); assert.equal(requests, 3);
-  assert.equal((await search({ cursor: firstSearch.nextCursor }, true)).error.code, 'invalid_args');
-  await (await runtime.getAdapterPage('twitter')).finalize([]);
-  console.log('Passed: site_run → live extension → UI-generated search responses, scroll pagination, retained remainder, cursor retry and fresh-search invalidation.');
-  console.log('Passed: real Chrome query/create/ownership, MCP docs, REPL function evaluation, CDP, event capture/loss, page/extension logs, timeout without replay, reset and finalize.');
+  console.log('Passed: real Chrome query/create/ownership, MCP docs, REPL page evaluation, CDP, event capture, console messages, timeout without replay, reset and finish.');
 } finally {
   await session?.close(); await client?.close(); channel?.close();
   await context?.close(); await new Promise(r => fixture.close(r));

@@ -1,4 +1,4 @@
-/** Object-model action validation shared by REPL sessions and adapters. */
+/** Object-model action validation shared by REPL sessions and the Playwright host. */
 import { ActionError } from './errors.js';
 import { z } from 'zod';
 import type { Expectation } from '../shared/page-contract.js';
@@ -30,6 +30,13 @@ export interface ActToolInput {
   method?: 'cdp' | 'dom';
   timeoutMs?: number;
   settleMs?: number;
+  button?: 'left' | 'right' | 'middle';
+  clickCount?: number;
+  modifiers?: Array<'Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift'>;
+  position?: { x: number; y: number };
+  force?: boolean;
+  values?: Array<string | { value?: string; label?: string; index?: number }>;
+  explicitTimeout?: boolean;
 }
 
 const frame = z.union([z.string(), z.number().int()]);
@@ -43,6 +50,10 @@ const actionShape = z.object({
   action: z.string(), target: targetShape.optional(), to: targetShape.optional(), value: z.string().optional(),
   files: z.array(z.string().min(1)).optional(), direction: z.enum(['up', 'down', 'left', 'right']).optional(), amount: z.number().optional(),
   timeoutMs: z.number().int().nonnegative().optional(), settleMs: z.number().int().min(0).max(10_000).optional(), method: z.enum(['cdp', 'dom']).optional(),
+  button: z.enum(['left', 'right', 'middle']).optional(), clickCount: z.number().int().min(1).max(3).optional(),
+  modifiers: z.array(z.enum(['Alt', 'Control', 'ControlOrMeta', 'Meta', 'Shift'])).optional(),
+  position: z.object({ x: z.number(), y: z.number() }).strict().optional(), force: z.boolean().optional(), explicitTimeout: z.boolean().optional(),
+  values: z.array(z.union([z.string(), z.object({ value: z.string().optional(), label: z.string().optional(), index: z.number().int().optional() }).strict()])).optional(),
 }).strict();
 export const expectationShape = z.object({ target: targetShape.optional(), text: z.string().min(1).optional(), notText: z.string().min(1).optional(), url: z.string().min(1).optional(), title: z.string().min(1).optional(), visible: z.boolean().optional(), value: z.string().optional(), checked: z.boolean().optional(), selected: z.array(z.string()).optional(), enabled: z.boolean().optional() }).strict();
 
@@ -148,7 +159,8 @@ export function checkActInput(input: ActToolInput): { target?: Target; to?: Targ
   if (rule.to === 'required' && !to) reject(input.action, `action "${input.action}" needs to.`);
   if (rule.to === 'forbidden' && to) reject(input.action, `action "${input.action}" does not take to.`);
   if (rule.value === 'present' && input.value === undefined) reject(input.action, `action "${input.action}" needs value. Pass "" to clear the field; omitting it would clear it by accident.`);
-  if (rule.value === 'nonempty' && !input.value) reject(input.action, `action "${input.action}" needs a non-empty value. Omitting it is not a default key.`);
+  if (input.values !== undefined && input.action !== 'select') reject(input.action, `action "${input.action}" does not take values.`);
+  if (rule.value === 'nonempty' && !input.value && !(input.action === 'select' && input.values?.length)) reject(input.action, `action "${input.action}" needs a non-empty value. Omitting it is not a default key.`);
   if (rule.value === 'forbidden' && present(input.value)) reject(input.action, `action "${input.action}" does not take value.`);
   if (rule.files === 'required' && !(input.files && input.files.length)) reject(input.action, `action "${input.action}" needs files.`);
   if (rule.files === 'forbidden' && input.files !== undefined) reject(input.action, `action "${input.action}" does not take files.`);

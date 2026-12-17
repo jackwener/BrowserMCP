@@ -28,7 +28,6 @@ export interface RuntimePage {
   evaluateWithArgs(js: string, args: Record<string, unknown>): Promise<unknown>;
   /** browsermcp extras */
   readonly session: string;
-  readonly surface: 'browser' | 'adapter';
   /** The interaction engine at this backend's edge (locate → wait → hit-test → real input → settle). */
   act(spec: ActSpec): Promise<ActResult>;
   /** Console messages and uncaught exceptions captured while attached (cursor-paged). */
@@ -38,7 +37,7 @@ export interface RuntimePage {
   dialog(op: 'get' | 'accept' | 'dismiss', text?: string): Promise<{ dialog: DialogInfo | null; handled?: string }>;
   /** Wait until an expectation about the page holds (text/url/title/selector/ref); throws expectation_failed with the failed checks and the page state. */
   expect(what: Expectation, opts?: { timeoutMs?: number }): Promise<CheckResult>;
-  /** Accessibility snapshot text for browser sessions and adapters. */
+  /** Accessibility snapshot text for browser sessions. */
   aria(opts?: { viewport?: boolean }): Promise<string>;
   /** Call one function of the page-side module (extension/src/page) in the main frame or a frame path, without scrolling. */
   pageCall(fn: string, args?: unknown, timeoutMs?: number, frame?: FrameStep | FrameStep[]): Promise<unknown>;

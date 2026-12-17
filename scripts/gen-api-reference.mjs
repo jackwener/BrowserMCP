@@ -1,80 +1,113 @@
-// Generate docs/api-reference.md from the TypeScript declarations of the object model (src/api/agent.ts).
-// The model-facing API reference is a projection of the code, never a hand-maintained copy (hand-written copies drift).
+// Generate the model-facing API reference from code, never by hand (hand-written copies drift):
+// - which Playwright members exist: the classes in src/mcp/js-playwright.mjs;
+// - their signatures and descriptions: Playwright's own types (playwright-core/types/types.d.ts);
+// - BrowserMCP's own objects: src/mcp/agent-objects.d.ts.
+// Output: docs/api-reference.md (the overview) and docs/api-members.json (one entry per member, for browser_docs).
 import ts from 'typescript';
-import { writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
-const entries = ['src/shared/api-contract.ts', 'src/api/webmcp.ts', 'src/api/streams.ts', 'src/api/api.ts', 'src/api/browser.ts', 'src/api/tab.ts', 'src/backends/extension-page.ts', 'src/backends/managed-page.ts', 'src/shared/page-contract.ts', 'src/protocol.ts', 'src/sites/define.ts', 'src/sites/drafts.ts', 'src/sites/executor.ts', 'src/recon/discover.ts', 'src/recon/analyzer.ts', 'adapter-sdk/index.d.ts'].map((f) => resolve(root, f));
-const program = ts.createProgram(entries, {
-  target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext,
-  strict: true, exactOptionalPropertyTypes: true, skipLibCheck: true, noEmit: true, lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
-});
-const checker = program.getTypeChecker();
-const FLAGS = ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseAliasDefinedOutsideCurrentScope | ts.TypeFormatFlags.WriteArrayAsGenericType;
+const require = createRequire(import.meta.url);
+const typesFile = resolve(dirname(require.resolve('playwright-core/package.json')), 'types/types.d.ts');
+const { version } = require('playwright-core/package.json');
 
-const doc = (sym) => { const parts = sym?.getDocumentationComment?.(checker) ?? []; return ts.displayPartsToString(parts).replace(/\s+/g, ' ').trim(); };
-let sf; // current source file while scanning
-const fmtType = (t) => checker.typeToString(t, undefined, FLAGS);
-const sigText = (sig) => {
-  const params = sig.getParameters().map((p) => {
-    const d = p.valueDeclaration; const optional = d && ts.isParameter(d) && (d.questionToken || d.initializer) ? '?' : '';
-    const t = fmtType(checker.getTypeOfSymbolAtLocation(p, d ?? sf));
-    return `${d && ts.isParameter(d) && d.dotDotDotToken ? "..." : ""}${p.getName()}${optional}: ${optional ? t.replace(/ \| undefined$/, '') : t}`;
-  });
-  return `(${params.join(', ')}): ${fmtType(sig.getReturnType())}`;
-};
-/** One member line: methods as signatures, object-valued properties expanded one level, everything else as a type. */
-function memberLines(type, indent, depth) {
-  const out = [];
-  for (const m of checker.getPropertiesOfType(type)) {
-    const name = m.getName();
-    if (name.startsWith('_') || ['constructor', 'use', 'toJSON'].includes(name)) continue; // runtime plumbing is not model surface
-    const decl = m.valueDeclaration ?? m.declarations?.[0];
-    if (decl && ts.canHaveModifiers(decl) && ts.getModifiers(decl)?.some((x) => x.kind === ts.SyntaxKind.PrivateKeyword)) continue;
-    if (decl && ts.getJSDocTags(decl).some((tag) => tag.tagName.text === 'internal')) continue; // host plumbing other API objects call
-    const t = checker.getTypeOfSymbolAtLocation(m, decl ?? sf);
-    const sigs = t.getCallSignatures();
-    const comment = doc(m);
-    if (sigs.length) { for (const s of sigs) out.push(`${indent}${name}${sigText(s)};${comment ? ` // ${comment}` : ''}`); continue; }
-    const props = checker.getPropertiesOfType(t);
-    const isObj = props.length && !t.isUnion() && (t.flags & ts.TypeFlags.Object) && !(t.symbol?.name === 'Promise') && !(t.symbol?.name === 'Map') && !(t.symbol?.name === 'Set') && depth < 2 && !['string', 'number', 'boolean'].includes(fmtType(t));
-    if (isObj && props.some((p) => checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration ?? sf).getCallSignatures().length)) {
-      out.push(`${indent}${name}: {${comment ? ` // ${comment}` : ''}`);
-      out.push(...memberLines(t, indent + '  ', depth + 1));
-      out.push(`${indent}};`);
-    } else { const opt = m.flags & ts.SymbolFlags.Optional; out.push(`${indent}${name}${opt ? '?' : ''}: ${opt ? fmtType(t).replace(/ \| undefined$/, '') : fmtType(t)};${comment ? ` // ${comment}` : ''}`); }
-  }
-  return out;
+// ── what the facade implements, per class ──
+const facade = readFileSync(resolve(root, 'src/mcp/js-playwright.mjs'), 'utf8');
+const implemented = new Map();
+for (const match of facade.matchAll(/\n {2}class (\w+) \{\n([\s\S]*?)\n {2}\}(?=\n)/g)) {
+  const names = new Set();
+  for (const m of match[2].matchAll(/^ {4}(?:async |get |static )?([a-zA-Z$][\w$]*)\s*\(/gm)) if (!['constructor', 'toString', 'toJSON'].includes(m[1])) names.add(m[1]);
+  for (const m of match[2].matchAll(/^ {6}this\.(keyboard|mouse|request) = /gm)) names.add(m[1]);
+  implemented.set(match[1], names);
 }
-const sections = [];
-const wanted = new Map([['AgentApi', 'interface'], ['Browser', 'class'], ['Tab', 'class']]);
-const aliases = ['EvaluateOptions', 'TabDiscoveryOptions', 'TabDiscoveryResult','EventStream', 'StreamReadOptions', 'StreamOptions', 'StreamEntry', 'StreamBatch', 'PageTool', 'PageToolsUpdate', 'Target', 'ActAction', 'ActOptions', 'ActionOutcome', 'ObserveOptions', 'ObserveResult', 'ObservedContent', 'ObservedFrame', 'DomSnapshot', 'DomEntry', 'FrameOwner', 'ElementDetails', 'ReadElementOptions', 'ReadOptions', 'ImageValue', 'Box', 'FindEntry', 'FindResult', 'QueryFindResult', 'ElementAtResult', 'ReadTextResult', 'DocumentReadResult', 'Expectation', 'CheckResult', 'FrameStep', 'DialogInfo', 'ConsoleEntry', 'UserTabInfo', 'CloseUserTabsResult', 'DownloadWaitResult', 'ToolDefinition', 'DraftExpectation', 'Arg', 'ArgValue', 'CommandRunResult', 'CommandRunError', 'DiscoverResult', 'EndpointCandidate', 'UrlMatch'];
-for (const entry of entries) { sf = program.getSourceFile(entry); ts.forEachChild(sf, (node) => {
-  if ((ts.isClassDeclaration(node) || ts.isInterfaceDeclaration(node)) && node.name && wanted.has(node.name.text) && !entry.endsWith('adapter-sdk/index.d.ts')) {
-    const sym = checker.getSymbolAtLocation(node.name);
-    const type = ts.isClassDeclaration(node) ? checker.getDeclaredTypeOfSymbol(sym) : checker.getTypeAtLocation(node);
-    const head = doc(sym);
-    sections.push(`${head ? `// ${head}\n` : ''}${wanted.get(node.name.text)} ${node.name.text} {\n${memberLines(type, '  ', 0).join('\n')}\n}`);
-  }
-  if ((ts.isTypeAliasDeclaration(node) || ts.isInterfaceDeclaration(node)) && aliases.includes(node.name.text)) {
-    sections.push((ts.isTypeAliasDeclaration(node) && node.type.getText(sf).startsWith('z.infer') ? `type ${node.name.text} = ${checker.typeToString(checker.getTypeAtLocation(node), node, FLAGS | ts.TypeFormatFlags.InTypeAlias)};` : node.getText(sf)).replace(/\s*\/\*\*[^*]*\*\/\s*/g, ' ').replace(/\n\s+/g, '\n  '));
-  }
-}); }
-// keep a stable order: the entry object first, then Browser, Tab, then the value types
-const order = ['interface AgentApi', 'class Browser', 'class Tab', 'type Target', 'type FrameStep', 'type ActAction', 'interface ActOptions', 'interface ActionOutcome', 'interface ObserveOptions', 'interface ReadOptions', 'interface ImageValue', 'interface Box', 'interface FindEntry', 'interface FindResult', 'interface QueryFindResult', 'interface ElementAtResult', 'interface ReadTextResult', 'interface Expectation', 'interface CheckResult', 'interface DialogInfo', 'interface ConsoleEntry', 'interface UserTabInfo', 'interface CloseUserTabsResult', 'interface DownloadWaitResult'];
-const key = (s) => s.replace(/^\/\/.*\n/, '').replace(/^export /, '');
-const rank = s => { const i = order.findIndex(k => key(s).startsWith(k)); return i < 0 ? order.length : i; };
-sections.sort((a, b) => rank(a) - rank(b));
-// `?` already says undefined for parameters (also inside type-literal method signatures); real `T | undefined` results and properties stay
-const clean = (s) => s.replace(/^export /gm, '').replace(/ \| undefined(?=[,)])/g, '');
-const md = `## API reference (generated from the public TypeScript declarations — do not edit)
+const PLAYWRIGHT_CLASSES = ['Page', 'Frame', 'Locator', 'FrameLocator', 'BrowserContext', 'Keyboard', 'Mouse', 'Response', 'Request', 'APIRequestContext', 'APIResponse', 'Dialog', 'Download', 'FileChooser', 'ConsoleMessage'];
+for (const cls of PLAYWRIGHT_CLASSES) if (!implemented.has(cls)) throw new Error(`js-playwright.mjs has no class ${cls}`);
 
-In \`js\` the globals are \`browser\`, \`agent\`, \`sites\`, \`recon\`, \`tools\`, \`session\` and \`nodeRepl\`. Await API methods; returned Tab and Browser handles persist across calls. Use docs_get with name:"api-reference" and member:"Tab.act" (or another class/member) for a focused reference. Site adapter definitions are documented in \`define-tools\`.
+// ── Playwright's declarations ──
+const program = ts.createProgram([typesFile], { target: ts.ScriptTarget.ES2022, skipLibCheck: true, noEmit: true, lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'] });
+const checker = program.getTypeChecker();
+const source = program.getSourceFile(typesFile);
+const interfaces = new Map();
+ts.forEachChild(source, function visit(node) {
+  if (ts.isInterfaceDeclaration(node) && PLAYWRIGHT_CLASSES.includes(node.name.text)) interfaces.set(node.name.text, node);
+  if (ts.isModuleDeclaration(node) && node.body) ts.forEachChild(node.body, visit);
+});
+const FLAGS = ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseAliasDefinedOutsideCurrentScope;
+const firstSentences = (text, max = 260) => {
+  const flat = text.replace(/\*\*NOTE\*\*[^\n]*\n?/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/```[\s\S]*?```/g, '').replace(/\s+/g, ' ').trim();
+  if (flat.length <= max) return flat;
+  const cut = flat.slice(0, max);
+  const end = cut.lastIndexOf('. ');
+  return (end > 80 ? cut.slice(0, end + 1) : `${cut}…`);
+};
+const members = {};
+const overview = [];
+const skipped = {};
+for (const cls of PLAYWRIGHT_CLASSES) {
+  const node = interfaces.get(cls);
+  if (!node) throw new Error(`Playwright type ${cls} not found`);
+  const type = checker.getTypeAtLocation(node);
+  const have = implemented.get(cls);
+  const listed = [];
+  for (const name of [...have].sort()) {
+    const symbol = type.getProperty(name);
+    if (!symbol) { // ours, not Playwright's (getByRef)
+      listed.push(`${name}*`);
+      continue;
+    }
+    const decl = symbol.valueDeclaration ?? symbol.declarations?.[0];
+    const t = checker.getTypeOfSymbolAtLocation(symbol, decl ?? node);
+    const sigs = t.getCallSignatures();
+    const lines = sigs.length
+      ? sigs.map(s => `${name}${checker.signatureToString(s, undefined, FLAGS)}`)
+      : [`${name}: ${checker.typeToString(t, undefined, FLAGS)}`];
+    const doc = firstSentences(ts.displayPartsToString(symbol.getDocumentationComment(checker)));
+    members[`${cls}.${name}`] = `${lines.join('\n')}${doc ? `\n// ${doc}` : ''}`;
+    listed.push(name);
+  }
+  skipped[cls] = (type.getProperties().map(p => p.getName()).filter(n => !have.has(n) && !/^(on|once|off|addListener|removeListener|prependListener)$/.test(n)));
+  overview.push(`- **${cls}**: ${listed.join(', ')}`);
+}
+
+// ── BrowserMCP's own objects ──
+const ours = readFileSync(resolve(root, 'src/mcp/agent-objects.d.ts'), 'utf8').replace(/^\/\*\*[\s\S]*?\*\/\n\n/, '');
+const oursProgram = ts.createSourceFile('agent-objects.d.ts', ours, ts.ScriptTarget.ES2022, true);
+ts.forEachChild(oursProgram, node => {
+  if (!ts.isInterfaceDeclaration(node)) return;
+  const owner = { User: 'user', Session: 'session', Pending: 'pending', Chrome: 'chrome', WebMCP: 'webmcp' }[node.name.text] ?? node.name.text;
+  members[owner] = node.getFullText(oursProgram).trim();
+  for (const member of node.members) if (member.name) members[`${owner}.${member.name.getText(oursProgram)}`] = member.getFullText(oursProgram).trim().replace(/^\s+/gm, '');
+});
+
+const md = `## API reference (generated from code — do not edit)
+
+\`browser_run_code\` binds Playwright's \`page\`, \`context\` and \`expect\`, with the members below (names, parameters, defaults and results as in Playwright ${version}; \`*\` marks a BrowserMCP addition). A Playwright member that is not listed fails with \`not_supported\`. For one member's signature: browser_docs {topic:"api", member:"Locator.click"}; for a class: member:"Locator".
+
+${overview.join('\n')}
+
+Differences from Playwright:
+- \`page\` is the session's current page at the start of each call; \`await page.goto(url)\` opens a tab when the session has none. \`context.pages()\` lists this session's pages.
+- Element handles (\`$\`, \`elementHandle\`, \`evaluateHandle\`) and request interception (\`route\`) do not exist; use locators and \`page.requests()\`.
+- \`page.request\` sends requests from inside the page: it carries the page's cookies and follows its same-origin rules.
+- Page listeners (\`page.on\`) run for 'dialog' and 'filechooser'; for other events use \`page.waitForEvent(event)\` started before the action.
+- \`page.screenshot()\` returns the bytes and also shows the image in the result.
+- Action timeout defaults to 5000 ms, navigation to 15000 ms (\`page.setDefaultTimeout\`). A locator that matches nothing on a page that has stopped changing fails after about 2 s, unless you pass a timeout.
+- \`page.getByRef('e12')\` (or \`page.locator('aria-ref=e12')\`) targets the element a snapshot line \`[ref=e12]\` names.
+
+BrowserMCP objects:
 
 \`\`\`ts
-${sections.map(clean).join('\n\n')}
+${ours.replace(/\ndeclare const[\s\S]*$/, '').trim()}
+
+declare const user: User;        // the user's own tabs
+declare const session: Session;  // this agent session
+declare const pending: Pending;  // embedded browser only
+declare const chrome: Chrome;
+declare const webmcp: WebMCP;
 \`\`\`
 `;
 writeFileSync(resolve(root, 'docs/api-reference.md'), md);
-console.log(`api reference → docs/api-reference.md (${md.length} chars, ${sections.length} declarations)`);
+writeFileSync(resolve(root, 'docs/api-members.json'), `${JSON.stringify(members, null, 0)}\n`);
+console.log(`api reference → docs/api-reference.md (${md.length} chars), docs/api-members.json (${Object.keys(members).length} members)`);

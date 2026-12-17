@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- breaking: the agent API is Playwright's. Four MCP tools replace all others: `browser_run_code` (JavaScript with `page`, `context` and `expect` as in Playwright, plus `user`, `session`, `pending`, `chrome`, `webmcp`), `browser_snapshot`, `browser_tabs` (list, new, select/borrow, close, release, finish) and `browser_docs`. Playwright members this runtime lacks fail with `not_supported` and name the alternative; misspelt members suggest the closest one. `browser`, `helper`, `agent`, `nodeRepl` and the `js`, `js_reset`, `tab_*`, `tabs_*`, `claim_tab`, `open_tab`, `navigate_tab`, `close_tab`, `release_tab`, `session_finish`, `docs_get`, `doctor` tools are gone
+- breaking: snapshots are Playwright AI snapshots with short refs (`[ref=e12]`, `page.getByRef('e12')`), child frames inline; refs never repeat within a tab, so a ref from an earlier page is reported stale instead of hitting another element
+- breaking: tool results are text sections (`### Result`, `### Error … (code: X)`, `### Page`, `### Changes`, `### Waiting for a decision`); data for the embedding app (error code, changes, pending, toolErrors, fallbacks) is in `_meta['browsermcp/result']`
+- breaking: site adapters, `sites`/`tools`/`recon`, adapter tools and the adapter SDK are removed; site knowledge belongs to the embedding app (e.g. a site.md)
+- feat: the API reference is generated from Playwright's own type declarations and the implementation (`browser_docs {topic:"api", member:"Locator.click"}`)
+- feat: strict mode violations list every match with its ref; locators print and are named in errors as Playwright writes them
+- perf: a locator that matches nothing on a page that has stopped changing fails in about 2 s unless a timeout was given; back-to-back reads share one secret-field scan
 - feat: the js bridge's guest half (`js-guest.mjs`) runs in any JavaScript realm and runs adapter modules with a context bound to the call (`JsSession.invoke`); where cells run is pluggable (`createMcpServer(rt, id, { caller: 'remote', guest })`): a remote session's cells and adapters run in its guest, never in this process, and it cannot write adapters
 - refactor(adapters): built-in adapters use web APIs only (bilibili WBI md5 and b23.tv short links, X search cursors), enforced by a test, so they run in a sandbox without Node
 - feat: `Runtime.noteSecrets(values)` records secret values the browser observed outside any session (a form the user submitted); they are redacted everywhere for the life of the process

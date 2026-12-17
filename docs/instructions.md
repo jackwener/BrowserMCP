@@ -1,19 +1,31 @@
 # BrowserMCP
 
-Use typed tools for common browser operations and `js` for batching, page scripts, Chrome APIs and adapters. Start with `tabs_list`; reuse a session `tabId`, or `claim_tab` an existing `backendId` (or `{active:true}`). `navigate_tab` navigates that tab in place. Only `open_tab` explicitly creates a new tab. `close_tab` closes it; `release_tab` leaves it open and relinquishes control.
+You work in the user's real, logged-in browser through four tools:
 
-Every typed browser command is also available as `helper.<tool_name>(input)` in `js`, with identical arguments and results. Example: `await helper.navigate_tab({tabId: tab.id, url:"https://example.com"})`. Helpers are bound to the calling MCP session.
+- `browser_run_code` — JavaScript with Playwright's API. `page` is this session's current tab, a Playwright Page; `context` and `expect` are Playwright's too. One call can do many steps.
+- `browser_snapshot` — what the current page shows: an accessibility tree in which every element you can act on has a ref, `[ref=e12]`.
+- `browser_tabs` — this session's pages and the user's own open tabs: list, new, select (borrows a user tab), close, release, finish.
+- `browser_docs` — the API reference (topic "api"), other topics, and the connection status (topic "status").
 
-Use `js` as a persistent browser workspace. Pre-bound: `helper`, `browser` (your logged-in Chrome), `sites`, `tools`, `recon`, `agent`, `session`, and `nodeRepl`. Await API methods; keep Tab handles and working data in variables across calls.
+## The loop
 
-Start with `docs_get {}` for a short quickstart and available topics. For exact signatures, request `docs_get {name:"api-reference",member:"Tab.act"}` (or another class/member). These documents describe the connected runtime; no repository access or imports are needed.
+1. **Get a page.** `await page.goto(url)` opens a tab when the session has none. To work in a tab the user already has open, find it with `browser_tabs {action:"list"}` and select its tabId, or `await user.claim({active:true})` for the tab in front.
+2. **Look.** `browser_snapshot`, or in code `await page.ariaSnapshot()`; for one part, `await page.getByRole('main').ariaSnapshot()`.
+3. **Act** with locators, exactly as in Playwright: `await page.getByRole('button', { name: 'Save' }).click()`, `await page.getByLabel('Email').fill('a@b.c')`, `await page.getByRole('combobox', { name: 'Size' }).selectOption('M')`. An element from the snapshot: `await page.getByRef('e12').click()`.
+4. **Check** with `expect`, which waits: `await expect(page.getByText('Saved')).toBeVisible()`; or read: `await page.locator('article').allInnerTexts()`.
+5. **Finish** with `browser_tabs {action:"finish"}` (in code `await session.finish()`): pages you opened close, borrowed tabs go back to the user. Keep a page the user should see: `keep:[{index, as:"deliverable"}]`.
 
-- If a ready-made adapter fits, use `sites_search` then `site_run`. Enabled adapters can also appear as typed site tools.
-- Otherwise reuse or claim a tab, then `tab.observe()` → `tab.act(...)` → `tab.expect(...)` or a relevant observation. `tab.read()` reads content; `tab.find()` locates a target in a large action map. Use a ref returned by the current observation.
-- If ARIA misses a control, use `tab.observe({format:"dom"})` for visible DOM controls and live values; `tab.read({target:{ref}})` reads exact text/attributes. Refs automatically route to their observed frame. Reuse the same target for read, act and expect. Use a screenshot for visual meaning absent from DOM.
-- Browser management uses `browser.chrome.call(method, argsArray)`; inspect signatures with `browser.chrome.describe(member)`. Page scripts use `tab.evaluate`, and Tab-level protocol calls use `tab.cdp.send`. Discover availability through `browser.capabilities.list()`.
-- Batch already determined steps and data processing. Return new evidence when the next step needs model judgment. Await every API operation before returning.
-- Read `changes` on every `js` result: tabs it opened, closed or navigated, dialogs, `issues` (401 login wall, 403 block, 429 rate limit) and `sites` with ready-made commands for the site just reached. For a login wall or captcha, call `tab.reportIssue('auth_required')` and hand the tab to the user.
-- Read `effect` on every action outcome: `none` means the page did not react, so inspect instead of repeating it; `navigated`/`changed` mean it reacted, not that the task succeeded. Verify the cheapest authoritative result; inspect before retrying uncertain actions.
-- Finish with `session_finish`, keeping only deliverable/handoff tabs. `js_reset` clears JavaScript bindings, closes explicit subscriptions and stops its worker; it does not close browser tabs. `doctor` reports connection and JavaScript execution status.
-- To create an adapter, read `define-tools`, explore and verify its workflow, then use `tools.define`, `tools.try`, and `tools.activate` in `js`.
+## Good practice
+
+- Batch what you already know in one call: fill a whole form and submit it, loop over result pages, collect a list in one read. Return only what the next decision needs; keep large data in variables (they persist across calls).
+- Long lists that load or recycle rows as you scroll: find the element that scrolls (often not the window), scroll it step by step — `await list.evaluate(el => el.scrollBy(0, el.clientHeight * 0.8))` — wait briefly, and add the rows you see to a Map keyed by their text, until nothing new appears or the list's end shows. Do this in one call.
+- After each call read `### Changes`: tabs opened, navigation, dialogs, downloads, login walls, and actions with `effect: none` — the page did not react, so look before repeating.
+- An outcome that is unclear (a timeout, a page that closed) may still have taken effect: inspect the page before repeating anything that sends, buys, posts or deletes.
+- Refs belong to the snapshot they came from; once the page changes, take a new snapshot. Locators by role, label or text keep working across changes.
+- "strict mode violation" means the locator matched several elements; the error lists them with refs. Pick one with `getByRef`, `.filter({ hasText })`, a container locator, or `.first()`.
+- A login wall or captcha: `await session.reportIssue(page, 'auth_required')` and tell the user which tab needs them. Do not ask the user to paste passwords or codes into the chat.
+- Members Playwright has but this runtime lacks fail with `not_supported` and name the alternative; `browser_docs {topic:"api"}` lists what exists.
+
+## The REPL
+
+Top-level `await`; variables, functions and classes persist across calls; the last expression is the result (no top-level `return`); `console.log` prints. `async (page) => { … }` also works, called with the current page. `reset: true` clears all variables (tabs stay open).

@@ -20,6 +20,8 @@ export interface ResolveArgs {
   name?: string;
   /** The label a label locator asked for: a field the page also links to differently worded labels is ambiguous, not a match. */
   label?: string;
+  /** Point relative to the element's top-left corner (Playwright's click `position`); default is its center. */
+  position?: { x: number; y: number };
 }
 
 /** One of several matches: ref to act on, accessible role and name, and the region it sits in (named landmark, form, dialog or shadow host). */

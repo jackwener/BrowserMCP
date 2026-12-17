@@ -3,7 +3,6 @@ import type { CloseUserTabsResult } from '../protocol.js';
 
 export interface PageOptions {
   session: string;
-  surface: 'browser' | 'adapter';
   /** bind this page object to one tab identity for its whole life (per-Tab pages); omitted = session-scope page with no tab */
   page?: string;
 }

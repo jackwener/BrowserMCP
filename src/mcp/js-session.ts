@@ -1,6 +1,4 @@
 import { compactErrorData } from '../api/errors.js';
-import { readDoc } from '../docs/manifest.js';
-import { selectApiReference } from '../docs/surface.js';
 import { PageFunction } from '../shared/api-contract.js';
 /** Persistent REPL with a per-session guest (a worker, or a sandboxed renderer) and a bridge to the existing object model. */
 import { Worker } from 'node:worker_threads';
@@ -13,7 +11,7 @@ type ActiveRun = { id: number; phase: 'running' | 'draining'; output: JsRunResul
 
 /**
  * Where agent code runs. The guest (js-guest.mjs) speaks the same messages everywhere:
- * host → guest `run` (a cell), `invoke` (an adapter module), `reply`; guest → host `call`, `write`, `log`, `image`,
+ * host → guest `run` (a cell), `reply`; guest → host `call`, `write`, `log`, `image`,
  * `draining`, `done`, `fatal`.
  */
 export interface JsGuest {
@@ -28,8 +26,8 @@ export interface JsGuest {
   ref?(): void;
   unref?(): void;
 }
-/** `globals`: the encoded bindings every cell sees. `moduleUrl`: how the guest imports an adapter file. */
-export type JsGuestFactory = ((init: { globals: unknown }) => JsGuest) & { moduleUrl?(file: string): string };
+/** `globals`: the encoded bindings every cell sees. */
+export type JsGuestFactory = (init: { globals: unknown }) => JsGuest;
 
 /** The local guest: a worker thread with the in-process V8 REPL and full Node. */
 export const workerGuest: JsGuestFactory = ({ globals }) => {
@@ -50,12 +48,9 @@ export const workerGuest: JsGuestFactory = ({ globals }) => {
   };
 };
 
-export interface JsInvokeResult { ok: boolean; value?: unknown; error?: JsRunResult['error'] }
-
 export class JsSession {
   private worker?: JsGuest;
   private active?: ActiveRun;
-  private invocations = new Map<number, (result: JsInvokeResult) => void>();
   private tail: Promise<unknown> = Promise.resolve();
   private generation = 0;
   private disposed = false;
@@ -67,7 +62,8 @@ export class JsSession {
   private drainWaiters = new Set<() => void>();
   runs = 0;
 
-  constructor(private readonly globals: Record<string, unknown>, private readonly onReset?: () => Promise<void>, private readonly guest: JsGuestFactory = workerGuest) {}
+  /** `prelude`: what each cell starts from (the current page for `page`), computed by the host before the cell runs. */
+  constructor(private readonly globals: Record<string, unknown>, private readonly onReset?: () => Promise<void>, private readonly guest: JsGuestFactory = workerGuest, private readonly prelude?: () => Promise<unknown>) {}
 
   status(): { state: 'idle' | 'running' | 'draining'; generation: number; pendingCalls: number; cleanupError?: string } {
     return { state: this.active ? this.active.phase : (this.pendingCalls || this.cleanup) ? 'draining' : 'idle', generation: this.generation, pendingCalls: this.pendingCalls + (this.cleanup ? 1 : 0), ...(this.cleanupError && { cleanupError: this.cleanupError }) };
@@ -92,10 +88,14 @@ export class JsSession {
       if (opts.signal?.aborted) return this.failure('js_cancelled', 'This call was cancelled before execution.');
       if (this.disposed || generation !== this.generation) return this.failure('js_reset', 'The session changed before this queued call could start.', 'Inspect the session and resubmit only the code you still need.');
       if (this.pendingCalls || this.cleanup) return this.failure('js_busy', 'An earlier browser/API operation is still completing.', 'Call doctor to inspect javascript.pendingCalls before submitting more code.');
-      return this.execute(code, opts.timeoutMs ?? 300_000, opts.signal);
+      return this.withPrelude().then(prelude => this.execute(code, opts.timeoutMs ?? 300_000, opts.signal, prelude));
     });
     this.tail = next.catch(() => {});
     return next;
+  }
+
+  private async withPrelude(): Promise<unknown> {
+    try { return await this.prelude?.(); } catch { return undefined; }
   }
 
   private failure(code: string, message: string, hint?: string): JsRunResult {
@@ -107,8 +107,6 @@ export class JsSession {
     this.worker = undefined;
     this.generation++;
     if (worker) void worker.terminate().catch(() => {});
-    for (const finish of this.invocations.values()) finish({ ok: false, error: { name: 'Error', code: code === 'js_timeout' || code === 'js_cancelled' ? 'command_outcome_unknown' : code, message, hint: 'The adapter ran in this session\'s JavaScript guest, which was stopped. Inspect the page before retrying.' } });
-    this.invocations.clear();
     const active = this.active;
     if (active) active.finish({ ...active.output, error: { name: 'Error', code, message,
       hint: 'JavaScript bindings were cleared. Already dispatched API operations may still complete; inspect the page before retrying.',
@@ -170,7 +168,7 @@ export class JsSession {
 
   private startWorker(): JsGuest {
     if (this.worker) return this.worker;
-    const globals = ['object', Object.entries(this.globals).map(([name, value]) => [name, name === 'sites' ? ['remote', this.reference(value as object)] : this.encode(value)])];
+    const globals = ['object', Object.entries(this.globals).map(([name, value]) => [name, this.encode(value)])];
     const worker = this.guest({ globals });
     this.worker = worker;
     worker.onOutput?.(text => { if (worker === this.worker && this.active) this.appendWrite(this.active.output, text); });
@@ -178,14 +176,6 @@ export class JsSession {
       if (worker !== this.worker) return;
       if (message.kind === 'fatal') { this.stop('js_worker_failed', message.error.message); return; }
       if (message.kind === 'call') { void this.call(worker, message); return; }
-      const invocation = this.invocations.get(message.run);
-      if (invocation) {
-        if (message.kind !== 'done') return;
-        this.invocations.delete(message.run);
-        try { invocation(message.ok ? { ok: true, value: this.decode(message.value) } : { ok: false, error: message.error }); }
-        catch (error) { invocation({ ok: false, error: { name: 'Error', message: String(error) } }); }
-        return;
-      }
       const active = this.active;
       if (!active || active.id !== message.run) return;
       try {
@@ -211,23 +201,8 @@ export class JsSession {
     return worker;
   }
 
-  /**
-   * Run an adapter module inside the guest, with `context` (tab, sites, recon, args) bound to this invocation.
-   * Unlike cells, invocations do not queue: an adapter may run while a cell that called it waits.
-   */
-  invoke(module: string, context: Record<string, unknown>): Promise<JsInvokeResult> {
-    if (this.disposed) return Promise.resolve({ ok: false, error: { name: 'Error', code: 'js_closed', message: 'JavaScript session was closed.' } });
-    return new Promise(resolve => {
-      const worker = this.startWorker();
-      const id = ++this.runs;
-      worker.ref?.();
-      this.invocations.set(id, result => { if (!this.active && !this.invocations.size) worker.unref?.(); resolve(result); });
-      worker.post({ kind: 'invoke', run: id, module, context: this.encode(context) });
-    });
-  }
-
   private async call(worker: JsGuest, message: any): Promise<void> {
-    if (this.active?.id !== message.run && !this.invocations.has(message.run)) {
+    if (this.active?.id !== message.run) {
       worker.post({ kind: 'reply', id: message.id, error: { code: 'js_inactive', message: 'This js call has finished. Await all API operations before returning.' } });
       return;
     }
@@ -237,23 +212,8 @@ export class JsSession {
       let receiver: any;
       for (const key of message.path) { receiver = target; target = target?.[key]; }
       if (typeof target !== 'function') {
-        const root = this.references.get(message.target);
-        const className = root instanceof Tab ? 'Tab' : root instanceof Browser ? 'Browser' : undefined;
         const path = message.path as string[];
-        const member = className ? [className, ...path.slice(0, -1)].join('.') : '';
-        const reference = member ? selectApiReference(readDoc('api-reference') ?? '', member) : null;
-        const depth = path.length > 1 ? 4 : 2;
-        const signatures = reference?.split('\n').filter(line => new RegExp(`^ {${depth}}[a-zA-Z]\\w*\\(`).test(line)) ?? [];
-        const query = path.at(-1)?.toLowerCase() ?? '';
-        const playwright = className === 'Tab' && path.length === 1 ? PLAYWRIGHT_ON_TAB[path[0]] : undefined;
-        const preferred = playwright?.method ?? (query === 'open' ? 'goto' : query === 'current' ? 'selected' : query);
-        signatures.sort((a, b) => Number(b.trimStart().startsWith(preferred)) - Number(a.trimStart().startsWith(preferred)));
-        const methods = signatures.slice(0, 6).map(line => line.trim().slice(0, 280));
-        throw Object.assign(new Error(`Unknown API method ${path.join('.')}`), {
-          code: 'unknown_method',
-          hint: playwright ? `Tab is not a Playwright Page. ${playwright.use}` : methods.length ? `Use a method signature from methods for ${member}.${query === 'current' ? ' selected() only searches session-owned tabs; claim the user’s foreground tab with browser.user.claimTab({active:true}).' : ''}` : 'Read docs_get api-reference for the relevant API object.',
-          data: { dispatched: false, ...(methods.length ? { methods } : {}) },
-        });
+        throw Object.assign(new Error(`${path.join('.') || 'value'} is not a function`), { code: 'unknown_method', hint: 'Read browser_docs for the available objects and methods.', data: { dispatched: false } });
       }
       const args = this.decodeCall(message.args);
       const value = await Reflect.apply(target, receiver, args);
@@ -267,7 +227,7 @@ export class JsSession {
     }
   }
 
-  private execute(code: string, timeoutMs: number, signal?: AbortSignal): Promise<JsRunResult> {
+  private execute(code: string, timeoutMs: number, signal?: AbortSignal, prelude?: unknown): Promise<JsRunResult> {
     return new Promise(resolve => {
       const worker = this.startWorker();
       worker.ref?.();
@@ -278,11 +238,11 @@ export class JsSession {
         clearTimeout(timer);
         signal?.removeEventListener('abort', cancel);
         this.active = undefined;
-        if (!this.invocations.size) worker.unref?.();
+        worker.unref?.();
         resolve(result);
       } };
       signal?.addEventListener('abort', cancel, { once: true });
-      worker.post({ kind: 'run', run: id, code });
+      worker.post({ kind: 'run', run: id, code, prelude });
     });
   }
 }
@@ -327,21 +287,3 @@ export function safeStringify(v: unknown, limit = 200_000): string {
   }
   return out;
 }
-
-/** Playwright Page/Locator names models reach for on a Tab, mapped to the Tab call that does the job. */
-const act = (action: string, value = '') => ({ method: 'act', use: `Use await tab.act({target:'e1_3', action:'${action}'${value}}) with a ref from tab.observe(), or target {role, name} / {selector}.` });
-const PLAYWRIGHT_ON_TAB: Record<string, { method: string; use: string }> = {
-  click: act('click'), dblclick: act('dblclick'), hover: act('hover'), focus: act('focus'),
-  fill: act('fill', ", value:'text'"), type: act('type', ", value:'text'"), pressSequentially: act('type', ", value:'text'"), press: act('press', ", value:'Enter'"),
-  check: act('check'), uncheck: act('uncheck'), setChecked: act('check'), selectOption: act('select', ", value:'Option label'"),
-  setInputFiles: act('upload', ", files:['/path/file']"), dragTo: act('drag', ", to:'e1_7'"), dragAndDrop: act('drag', ", to:'e1_7'"), tap: act('click'),
-  goBack: { method: 'back', use: 'Use await tab.back().' }, goForward: { method: 'forward', use: 'Use await tab.forward().' },
-  ...Object.fromEntries(['locator', 'getByRole', 'getByText', 'getByLabel', 'getByPlaceholder', 'getByTestId', 'getByTitle', 'getByAltText', '$', '$$', 'querySelector', 'querySelectorAll'].map(name => [name,
-    { method: 'observe', use: 'There are no locator objects: await tab.observe() returns refs (e1_3) for tab.act; await tab.find({selector}) or tab.find({role, name}) lists matches. Act directly with target {role, name} or {selector}.' }])),
-  ...Object.fromEntries(['textContent', 'innerText', 'innerHTML', 'content', 'allTextContents', 'allInnerTexts', 'inputValue', 'getAttribute'].map(name => [name,
-    { method: 'read', use: 'Use await tab.read({target}) for one element (text, attributes, live value), await tab.read() for page text, or await tab.observe() for the structure.' }])),
-  ...Object.fromEntries(['$eval', '$$eval', 'evaluateHandle'].map(name => [name, { method: 'evaluate', use: 'Use await tab.evaluate((arg) => …, arg); it runs in the page and returns JSON.' }])),
-  ...Object.fromEntries(['waitForSelector', 'waitForURL', 'waitForLoadState', 'waitForFunction', 'waitForNavigation', 'waitForTimeout', 'waitFor', 'isVisible', 'isEnabled', 'isChecked'].map(name => [name,
-    { method: 'expect', use: 'Actions already wait for the page to settle. To wait for or check a state use await tab.expect({text|url|title|target, visible|enabled|checked|value…}); it retries until timeoutMs.' }])),
-  ...Object.fromEntries(['mainFrame', 'frame', 'frameLocator'].map(name => [name, { method: 'frames', use: 'Use await tab.frames() to list frames, then pass frame to observe/act/read.' }])),
-};

@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BROWSER_CAPABILITIES, projectApiReference, selectApiReference } from './surface.js';
+import { BROWSER_CAPABILITIES } from './surface.js';
 
 export type DocMode = 'included' | 'model' | 'lookup';
 export interface DocEntry {
@@ -20,18 +20,12 @@ export interface DocContext { backend: 'extension' | 'electron' | 'none'; capabi
 
 export const DOCS_MANIFEST: DocEntry[] = [
   { name: 'instructions', mode: 'included' },
-  { name: 'api-use', mode: 'lookup', description: 'detailed browser actions, locators, network evidence, and recovery' },
   { name: 'safety', mode: 'included' },
-  { name: 'tab-lifecycle', mode: 'lookup', description: 'session tabs, claiming user tabs, and finalization', when: { backends: ['extension'] } },
-  { name: 'sites', mode: 'lookup', description: 'find, run, and define site adapters' },
-  { name: 'js-tool', mode: 'model', description: 'compact browser REPL quickstart' },
-  { name: 'repl-session', mode: 'lookup', description: 'persistent declarations, output, timeout/reset and execution recovery' },
-  { name: 'api-reference', mode: 'model', description: 'the whole object model, generated from its TypeScript declarations' },
-  { name: 'errors', mode: 'lookup', description: 'error code families and what to do for each' },
-  { name: 'recon', mode: 'lookup', description: 'read before discovering a site’s API endpoints' },
-  { name: 'define-tools', mode: 'lookup', description: 'read before defining a site adapter' },
+  { name: 'api-reference', mode: 'model', description: 'every supported Playwright member and the BrowserMCP objects (user, session, pending, chrome, webmcp)' },
+  { name: 'tabs', mode: 'lookup', description: 'the current page, the user\'s tabs, popups, and finishing' },
+  { name: 'errors', mode: 'lookup', description: 'error codes and what to do for each' },
   ...BROWSER_CAPABILITIES.filter((entry) => entry.doc).map((entry): DocEntry => ({ name: entry.doc!, mode: 'model', when: { capabilities: [entry.id] } })),
-  { name: 'troubleshooting', mode: 'lookup', description: 'read when the browser bridge fails' },
+  { name: 'troubleshooting', mode: 'lookup', description: 'read when the browser connection fails' },
 ];
 
 let docsDirCache: string | undefined;
@@ -59,9 +53,23 @@ export function readDoc(name: string): string | null {
 export function readDocForContext(name: string, ctx: DocContext, member?: string): string | null {
   if (!listDocs(ctx).some((entry) => entry.name === name && entry.available)) return null;
   const source = readDoc(name);
-  if (!source || name !== 'api-reference') return source;
-  const projected = projectApiReference(source, ctx.capabilities as import('../protocol.js').BrowserFeature[]);
-  return member ? selectApiReference(projected, member) : projected;
+  if (!source || name !== 'api-reference' || !member) return source;
+  return apiMember(member);
+}
+
+let membersCache: Record<string, string> | undefined;
+/** One member ("Locator.click", "user.claim") or a whole class ("Locator") of the generated reference (docs/api-members.json). */
+function apiMember(member: string): string | null {
+  membersCache ??= JSON.parse(fs.readFileSync(path.join(docsDir(), 'api-members.json'), 'utf8')) as Record<string, string>;
+  const all = membersCache;
+  const key = Object.keys(all).find(k => k.toLowerCase() === member.trim().toLowerCase());
+  if (key) return all[key];
+  const prefix = `${member.trim()}.`.toLowerCase();
+  const inClass = Object.keys(all).filter(k => k.toLowerCase().startsWith(prefix));
+  if (inClass.length) return inClass.map(k => all[k]).join('\n\n');
+  const name = member.split('.').pop()!.toLowerCase();
+  const near = Object.keys(all).filter(k => k.toLowerCase().endsWith(`.${name}`));
+  return near.length ? `No member "${member}". Did you mean: ${near.join(', ')}?` : null;
 }
 
 export function listDocs(ctx: DocContext): Array<DocEntry & { available: boolean }> {
@@ -83,11 +91,11 @@ export function buildInstructions(ctx: DocContext): string {
   const parts: string[] = [];
   for (const d of DOCS_MANIFEST) {
     if (d.mode !== 'included' || !applies(d, ctx)) continue;
-    const text = readDoc(d.name);
+    const text = readDocForContext(d.name, ctx);
     if (text) parts.push(text.trim());
   }
   const lookups = DOCS_MANIFEST.filter((d) => d.mode === 'lookup' && applies(d, ctx)).map((d) => `- \`${d.name}\`: ${d.description ?? ''}`);
-  if (lookups.length) parts.push(`## Lookup docs (call docs_get)\n${lookups.join('\n')}`);
+  if (lookups.length) parts.push(`## More (browser_docs {topic})\n${lookups.join('\n')}\n- \`api\`: every supported member and its signature`);
   const out = parts.join('\n\n');
   instructionsCache.set(key, out);
   return out;

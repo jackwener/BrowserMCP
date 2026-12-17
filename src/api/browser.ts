@@ -9,8 +9,6 @@ import type { StreamOptions, StreamReadOptions, StreamBatch } from '../protocol.
 import type { CloseUserTabsResult } from '../protocol.js';
 import type { ManagedRuntimePage } from '../backends/managed-page.js';
 import { ActionError } from './errors.js';
-import { buildInstructions, readDocForContext, type DocContext } from '../docs/manifest.js';
-import { BROWSER_CAPABILITIES } from '../docs/surface.js';
 import { Tab } from './tab.js';
 import type { SessionContext } from './context.js';
 
@@ -129,26 +127,4 @@ export class Browser {
     if (this.ctx.rt.isManagedPage(page)) await page.nameSession(name);
   }
 
-  readonly capabilities = {
-    list: async (): Promise<Array<{ id: string; description: string }>> => {
-      return BROWSER_CAPABILITIES.filter((capability) => this.ctx.rt.hasFeature(capability.id)).map(({ id, description }) => ({ id, description }));
-    },
-    get: async (id: string): Promise<Record<string, unknown>> => {
-      const page = await this.page();
-      if (!this.ctx.rt.hasFeature(id as import('../protocol.js').BrowserFeature)) throw new ActionError('capability_unavailable', `${id} is not advertised by the connected extension.`, 'Call browser.capabilities.list() or doctor for current capabilities.');
-      this.ctx.state.capabilities.add(id);
-      if (id === 'cdp') return { documentation: () => readDocForContext('capabilities/cdp', { backend: this.ctx.rt.backend(), capabilities: this.ctx.rt.features() }) };
-      if (id === 'chrome-api') return this.chrome;
-      if (id === 'extension-logs') return this.logs;
-      if (id === 'viewport') return { set: ({ width, height }: { width: number; height: number }) => page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false }), reset: () => page.cdp('Emulation.clearDeviceMetricsOverride', {}) };
-      if (id === 'visibility') { const ext = this.ext(page); return { get: () => ext.getVisibility(), set: (v: boolean) => ext.setVisibility(v), documentation: () => readDocForContext('capabilities/visibility', { backend: this.ctx.rt.backend(), capabilities: this.ctx.rt.features() }) }; }
-      if (id === 'webmcp') { const sel = await this.tabs.selected(); if (!sel) throw new ActionError('no_tab', 'Open a tab first', 'Call browser.tabs.new (or browser.user.claimTab a user tab) before using this capability.'); return { list: () => sel.webmcp.list(), call: (name: string, input?: Record<string, unknown>) => sel.webmcp.call(name, input), documentation: () => readDocForContext('capabilities/webmcp', { backend: this.ctx.rt.backend(), capabilities: this.ctx.rt.features() }) }; }
-      throw new ActionError('unknown_capability', `no capability "${id}"`, 'Use browser.capabilities to see what this backend supports.');
-    },
-  };
-
-  async documentation(): Promise<string> {
-    const ctx: DocContext = { backend: this.type, capabilities: this.ctx.rt.features() };
-    return `${buildInstructions(ctx)}\n\n${readDocForContext('js-tool', ctx) ?? ''}\n\n${readDocForContext('api-reference', ctx) ?? ''}`;
-  }
 }

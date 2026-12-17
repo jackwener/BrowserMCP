@@ -1,6 +1,6 @@
 # BrowserMCP 中文指南
 
-BrowserMCP 是一个连接到真实 Chrome 的 MCP browser service。Chrome extension 负责 tab、CDP 和页面操作；本地 host 把这些能力提供给 MCP client。site Adapter 是建立在同一个 browser API 之上的可选能力，用来封装经过验证的站点操作。
+BrowserMCP 是一个连接到真实 Chrome 的 MCP browser service。Chrome extension 负责 tab、CDP 和页面操作；本地 host 把这些能力提供给 MCP client。Agent 写的是 Playwright 风格的代码，模型本来就熟悉。
 
 ## 安装
 
@@ -18,20 +18,17 @@ BrowserMCP 是一个连接到真实 Chrome 的 MCP browser service。Chrome exte
 
 ## Browser 工作流
 
-以 `js` 为 browser 的主要入口。用 `let tab = await browser.tabs.new(url)` 打开新 tab，或用 `await browser.user.openTabs({query:"…"})` 找到现有 tab，再用 `let tab = await browser.user.claimTab({tabId})` 接管。随后按 **observe → act → verify** 工作：
+Agent 只有四个工具：`browser_run_code`、`browser_snapshot`、`browser_tabs`、`browser_docs`。主入口是 `browser_run_code`：里面写的就是 **Playwright 的 API**，`page` 是本会话的当前 tab（会话里还没有 tab 时，`await page.goto(url)` 会新开一个），`context`、`expect` 也和 Playwright 一致：
 
-- `tab.observe` 给出可访问性快照和 opaque Element ref；`tab.read` 读取长文档的线性文本。
-- `tab.act` 等待目标可操作、定位、执行真实输入并等待页面稳定。所有 API 方法都用 `await`；变量、function 和 class 跨调用保留。
-- `tab.expect` 轮询你要确认的结果。页面变化后重新 observe，不要沿用旧引用。
-- 如果 `tab.act` 返回 `openedTabs`，将其中的条目直接传给 `browser.tabs.get()`，包括 pending 的条目。下载时把 `result.download` 直接传给 `tab.download`，确认文件是否完成。
+- 定位和操作：`await page.getByRole('button', { name: '保存' }).click()`、`await page.getByLabel('邮箱').fill('a@b.c')`；快照里的元素用 `await page.getByRef('e12')`。
+- 观察：`browser_snapshot` 或 `await page.ariaSnapshot()`，返回带 ref（`[ref=e12]`）的可访问性树，iframe 内容内联在 iframe 那一行下面。
+- 校验：`await expect(page.getByText('已保存')).toBeVisible()`，会自动等待。
+- 一次调用可以做很多步；变量跨调用保留。Playwright 有而这里没实现的成员会报 `not_supported` 并给出替代写法。
+- 每次调用后看 `### Changes`：新开的 tab、跳转、对话框、下载、登录墙，以及没有任何效果的操作（`effect: none`）。
 
-完成后调用 `session_finish`。没有保留的 agent tab 会关闭；已接管的 user tab 会释放。需要把新 tab 留给用户时标记为 `deliverable`，需要供后续回合继续接管时标记为 `handoff`。也可用 `tab.release` 保留单个 tab，或用 `tab.close` 明确关闭。详见 [tab 生命周期](tab-lifecycle.md)。
+借用用户已经打开的 tab：`await user.tabs({ query: '…' })` 查找，`await user.claim({ tabId })` 或 `{ active: true }` 接管，它就成为 `page`。完成后用 `browser_tabs {action:"finish"}`（代码里 `await session.finish()`）：agent 自己开的 tab 关闭，借用的 tab 原样还给用户；需要留给用户的用 `keep` 标记为 `deliverable`。详见 [页面与 tab](tabs.md)。
 
-## Site Adapter
-
-内置 Adapter 覆盖 Twitter/X、Bilibili 和 Reddit。`sites_search` 查找命令和参数，`site_run` 直接执行；在 `js` 中可用 `await sites.enable('reddit')` 暴露该站的动态工具。Adapter 与交互式 browser 操作使用同一个 `Tab` API 和当前 Chrome 登录状态。
-
-创建自己的 Adapter 时，先用 `tab.network.list()/detail()` 和 `recon.discover(tab)` 找候选 API，再验证鉴权、参数、分页及错误行为。`tools.define` 创建不会立即生效的 draft；用 `tools.try` 传入真实参数和结果断言验证，通过后用 `tools.activate` 发布。系统不会根据一次操作轨迹猜测并生成永久工具。详见 [Adapter 指南](define-tools.md)。
+站点知识（入口、接口、注意事项）由宿主应用维护（例如 Kaze 的 site.md），BrowserMCP 不再内置站点适配器。
 
 ## 架构与开发
 
@@ -40,9 +37,9 @@ MCP client → stdio launcher → local host ⇄ Chrome extension → website
                                    Native Messaging
 ```
 
-MCP client 通过 stdio 连接 launcher，launcher 通过本地 Unix domain socket（Windows 使用 named pipe）连接 host，不提供远程 MCP 或 HTTP 服务。host 由 Chrome 通过 Native Messaging 启动；extension 管理 tab lease、CDP 附着和虚拟光标。每个 MCP client 使用独立的 tab 与 JavaScript session，避免相互清理。`src/api/` 是 browser object model，`src/mcp/` 暴露 MCP tools 与 `js`，`src/sites/` 加载和执行 Adapter。
+MCP client 通过 stdio 连接 launcher，launcher 通过本地 Unix domain socket（Windows 使用 named pipe）连接 host，不提供远程 MCP 或 HTTP 服务。host 由 Chrome 通过 Native Messaging 启动；extension 管理 tab lease、CDP 附着和虚拟光标。每个 MCP client 使用独立的 tab 与 JavaScript session，避免相互清理。`src/mcp/js-playwright.mjs` 是 agent 看到的 Playwright API，`src/api/pw-host.ts` 把每个调用落到引擎上，`src/mcp/server.ts` 暴露四个 MCP 工具。
 
-开发构建与测试命令见 [README](../README.md#development)。Browser 操作的错误代码见 [错误说明](errors.md)，`js` API 见 [生成的参考](api-reference.md)。
+开发构建与测试命令见 [README](../README.md#development)。Browser 操作的错误代码见 [错误说明](errors.md)，API 见 [生成的参考](api-reference.md)。
 
 ## 本地配置
 

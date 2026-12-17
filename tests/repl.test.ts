@@ -1,13 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { JsSession } from '../src/mcp/js-session.js';
-import { createMcpServer } from '../src/mcp/server.js';
-import { Runtime } from '../src/runtime/runtime.js';
-import type { RuntimePage } from '../src/backends/page-types.js';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { pack, unpack } from '../src/mcp/js-guest.mjs';
 
 const sessions: JsSession[] = [];
@@ -53,10 +45,10 @@ describe('persistent Node REPL', () => {
     let effects = 0;
     const entered = new Promise<void>(r => { started = r; });
     const pending = new Promise<void>(r => { release = r; });
-    const s = repl({ browser: { slow: async () => { started(); await pending; effects++; }, later: async () => { effects++; } } });
-    const active = s.run('await browser.slow(); await browser.later()');
+    const s = repl({ api: { slow: async () => { started(); await pending; effects++; }, later: async () => { effects++; } } });
+    const active = s.run('await api.slow(); await api.later()');
     await entered;
-    const queued = s.run('await browser.later()');
+    const queued = s.run('await api.later()');
     expect(s.reset()).toEqual({ reset: true, pendingCalls: 1 });
     expect((await active).error?.code).toBe('js_reset');
     expect((await queued).error?.code).toBe('js_reset');
@@ -70,79 +62,9 @@ describe('persistent Node REPL', () => {
 
 });
 
-it('runs discovery → observe → act → verify → cleanup through MCP and the REPL worker', async () => {
-  const rt = new Runtime();
-  let clicked = false;
-  let finalized = false;
-  const page = {
-    getActivePage: () => 'page-one',
-    newTab: async () => 'page-one', getCurrentUrl: async () => 'https://example.com/', evaluate: async () => 'Example',
-    screenshot: async () => 'aW1hZ2U=',
-    tabs: async () => [{ page: 'page-one', tabId: 1, state: 'active' }],
-    pageCall: async (method: string) => method === 'observeFrame' ? { state: clicked ? '- heading "Done"' : '- button "Continue" [ref=e1]', children: [] } : null,
-    act: async () => { clicked = true; return { ok: true, kind: 'click', matches_n: 1, method: 'cdp', ref: 'e1' }; },
-    expect: async () => ({ ok: clicked, failed: clicked ? [] : ['not clicked'] }),
-    finalize: async () => { finalized = true; return { closed: ['page-one'], released: [], retained: [], failed: [] }; },
-  } as unknown as RuntimePage;
-  rt.backend = () => 'extension';
-  rt.getBrowserPage = async () => page;
-  rt.pageFor = async () => page;
-  rt.isManagedPage = (() => true) as unknown as typeof rt.isManagedPage;
-  const session = createMcpServer(rt, 'repl-e2e');
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  const client = new Client({ name: 'repl-e2e', version: '1' }, { capabilities: {} });
-  await session.server.connect(serverTransport);
-  await client.connect(clientTransport);
-  const call = async (name: string, args = {}) => {
-    const r = await client.callTool({ name, arguments: args });
-    const text = (r.content as Array<{ type: string; text?: string }>).find(c => c.type === 'text')!.text!;
-    return { result: r, text, body: (() => { try { return JSON.parse(text); } catch { return null; } })() };
-  };
-  try {
-    expect((await client.listTools()).tools.map(t => t.name).sort()).toEqual(['claim_tab', 'close_tab', 'docs_get', 'doctor', 'js', 'js_reset', 'navigate_tab', 'open_tab', 'release_tab', 'session_finish', 'site_run', 'sites_search', 'tab_act', 'tab_observe', 'tabs_close', 'tabs_list']);
-    expect((await call('docs_get', { name: 'api-reference', member: 'Tab.act' })).text).toContain('ActionOutcome');
-    const opened = await call('js', { code: 'let tab = await browser.tabs.new("https://example.com/"); tab' });
-    expect(opened.body, opened.text).toEqual({ ok: true, value: { type: 'Tab', id: 'page-one' } });
-    expect((await call('js', { code: 'typeof tab' })).body.value).toBe('object');
-    expect((await call('js', { code: 'await tab.observe()' })).body.value.state).toContain('[ref=e1]');
-    const pwClick = await call('js', { code: 'await tab.click("text=Continue")' });
-    expect(pwClick.body.error).toMatchObject({ code: 'unknown_method', hint: expect.stringContaining("action:'click'") });
-    expect(pwClick.body.error.methods[0]).toMatch(/^act\(/);
-    expect((await call('js', { code: 'await tab.getByRole("button").click()' })).body.error.hint).toContain('not Playwright locators');
-    expect((await call('js', { code: 'await tab.waitForSelector("h1")' })).body.error.hint).toContain('tab.expect(');
-    expect((await call('js', { code: 'await page.goto("https://example.com/")' })).body.error.hint).toContain('browser.tabs.new(url)');
-    expect(clicked).toBe(false);
-    const invalid = await call('js', { code: 'await tab.act({action:"press", target:{ref:"e1"}})' });
-    expect(invalid.body.error.code).toBe('invalid_args');
-    expect(clicked).toBe(false);
-    const acted = await call('js', { code: 'tab.act({action:"click", target:{ref:"e1"}}); "dispatched"' });
-    expect(acted.body.value).toBe('dispatched');
-    expect(clicked).toBe(true);
-    expect((await call('js', { code: 'await tab.expect({text:"Done"})' })).body.value.ok).toBe(true);
-    const observed = await call('js', { code: 'await tab.observe({mode:"both"})' });
-    expect(observed.result.content).toContainEqual({ type: 'image', data: 'aW1hZ2U=', mimeType: 'image/png' });
-    expect(observed.body.value.image).toEqual({ image: 'image/png' });
-    await call('session_finish');
-    expect(finalized).toBe(true);
-  } finally { await client.close(); await session.close(); await rt.shutdown(); }
-});
+// The end-to-end MCP flow (goto → snapshot → act → finish) is in run-code.test.ts.
 
 describe('guest bridge', () => {
-  it('runs an adapter module with its own bound context, alongside a waiting cell', async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'browsermcp-invoke-'));
-    const file = path.join(dir, 'title.js');
-    writeFileSync(file, 'export default { run: async ({ tab, args }) => ({ title: await tab.title(), n: args.n, later: await tab.child().then(c => c.name()) }) };');
-    const s = repl({});
-    const child = { name: async () => 'child' };
-    const cell = s.run('await new Promise(r => setTimeout(r, 100)); "cell"');
-    const invoked = await s.invoke(pathToFileURL(file).href, { tab: { title: async () => 'Title', child: async () => child }, args: { n: 2 } });
-    expect(invoked).toEqual({ ok: true, value: { title: 'Title', n: 2, later: 'child' } });
-    expect((await cell).value).toBe('cell');
-    const broken = path.join(dir, 'broken.js');
-    writeFileSync(broken, 'export default { run: async () => { throw Object.assign(new Error("nope"), { code: "auth_required" }); } };');
-    expect(await s.invoke(pathToFileURL(broken).href, {})).toMatchObject({ ok: false, error: { code: 'auth_required', message: 'nope' } });
-  });
-
   it('packs values JSON cannot carry for a bridge without structured clone', () => {
     const value = { u: undefined, list: [1, undefined], big: 10n ** 20n, inf: -Infinity, nan: NaN, zero: -0, bytes: new Uint8Array([0, 255, 7]), buffer: new Uint16Array([1, 2]).buffer };
     const back = unpack(pack(value));

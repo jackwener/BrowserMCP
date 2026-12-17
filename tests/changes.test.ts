@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { Runtime } from '../src/runtime/runtime.js';
-import { BUILTIN_ADAPTERS_DIR } from '../src/lib/sources.js';
 import type { BrowserEvent } from '../src/protocol.js';
 import type { BrowserBackend } from '../src/backends/backend.js';
 import type { RuntimePage } from '../src/backends/page-types.js';
@@ -16,8 +15,7 @@ async function runtime() {
     subscribe: (listener) => { push = listener; return () => {}; },
     dispose: async () => {},
   };
-  const rt = new Runtime({ backend, sources: [{ dir: BUILTIN_ADAPTERS_DIR, kind: 'builtin' }] });
-  await rt.init();
+  const rt = new Runtime({ backend });
   const events: BrowserEvent[] = [];
   rt.on('browser-event', (e) => events.push(e));
   return { rt, push: (e: BrowserEvent) => push(e), events };
@@ -45,26 +43,6 @@ describe('changes reported with each js call', () => {
       dialogs: [{ tab: 'p1', type: 'confirm', message: 'Leave?' }],
     });
     expect(await rt.changesSince('s1', state.changes.seq)).toBeUndefined();
-  });
-
-  it('suggests the adapters of a site the session reached, once', async () => {
-    const { rt, push } = await runtime();
-    const state = rt.session('s1');
-    let from = state.changes.seq;
-    push({ kind: 'tab_navigated', session: 'mcp:s1', page: 'p1', tabId: 1, url: 'https://www.bilibili.com/video/BV1xx' });
-    const first = await rt.changesSince('s1', from);
-    expect(first?.sites?.[0]?.site).toBe('bilibili');
-    expect(first?.sites?.[0]?.commands.length).toBeGreaterThan(0);
-    from = state.changes.seq;
-    push({ kind: 'tab_navigated', session: 'mcp:s1', page: 'p1', tabId: 1, url: 'https://search.bilibili.com/all?keyword=x' });
-    expect((await rt.changesSince('s1', from))?.sites).toBeUndefined();
-    // a site whose commands the session already ran is not suggested
-    rt.session('s2').suggestedSites.add('reddit');
-    push({ kind: 'tab_navigated', session: 'mcp:s2', page: 'p5', tabId: 5, url: 'https://www.reddit.com/r/x' });
-    expect((await rt.changesSince('s2', 0))?.sites).toBeUndefined();
-    // a host that only ends with the domain's letters is not that site
-    push({ kind: 'tab_navigated', session: 'mcp:s2', page: 'p5', tabId: 5, url: 'https://notbilibili.com/' });
-    expect((await rt.changesSince('s2', 0))?.sites).toBeUndefined();
   });
 
   it('reports page issues once each, and tells the embedding browser when a tab needs the user', async () => {

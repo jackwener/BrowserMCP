@@ -30,14 +30,13 @@ describe('stdio launcher when Chrome starts later', () => {
     cleanup.push(() => client.close());
 
     expect(client.getInstructions()).toContain('BrowserMCP');
-    expect((await client.listTools()).tools.map((tool) => tool.name)).toContain('js');
+    expect((await client.listTools()).tools.map((tool) => tool.name).sort()).toEqual(['browser_docs', 'browser_run_code', 'browser_snapshot', 'browser_tabs']);
     expect((await client.listResources()).resources.some((resource) => resource.uri.startsWith('browsermcp://docs/'))).toBe(true);
-    const offline = await client.callTool({ name: 'js', arguments: { code: 'await browser.tabs.new("https://example.com")' } });
+    const offline = await client.callTool({ name: 'browser_run_code', arguments: { code: 'await page.goto("https://example.com")' } });
     expect(offline.isError).toBe(true);
     expect(offline.content).toMatchObject([{ type: 'text', text: expect.stringContaining('host_unavailable') }]);
 
     const rt = new Runtime();
-    await rt.init();
     const host = await startIpcServer(rt, { version: 'test', probe: async () => ({ browserId: 'late-browser', extensionResponsive: true }) });
     let activeHost = host;
     cleanup.push(async () => { await activeHost.close(); await rt.shutdown(); });
@@ -52,7 +51,7 @@ describe('stdio launcher when Chrome starts later', () => {
     cleanup.push(() => other.close());
     const firstFile = publish(host);
     const otherFile = publish(other, 'other-browser');
-    const ambiguous = await client.callTool({ name: 'doctor', arguments: {} });
+    const ambiguous = await client.callTool({ name: 'browser_docs', arguments: { topic: 'status' } });
     expect(ambiguous.content).toMatchObject([{ type: 'text', text: expect.stringContaining('browser_selection_required') }]);
     await expect.poll(() => rt.sessions.size).toBe(0);
     const diagnostic = await promisify(execFile)(process.execPath, ['--import', 'tsx', '--input-type=module', '-e',
@@ -76,32 +75,32 @@ describe('stdio launcher when Chrome starts later', () => {
     try {
       await Promise.race([changed, new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error('tools/list_changed was not sent')), 5000); })]);
     } finally { clearTimeout(timeout); }
-    const online = await client.callTool({ name: 'doctor', arguments: {} });
+    const online = await client.callTool({ name: 'browser_docs', arguments: { topic: 'status' } });
     expect(online.isError).not.toBe(true);
     expect(fs.existsSync(staleFile)).toBe(false);
     expect(fs.existsSync(staleDir)).toBe(false);
     expect(rt.sessions.size).toBe(1);
     expect(online.content).toMatchObject([{ type: 'text', text: expect.stringContaining('"ok":true') }]);
-    expect((await client.listTools()).tools.map((tool) => tool.name)).toContain('js');
-    await client.callTool({ name: 'js', arguments: { code: 'let oldBinding = 42' } });
+    expect((await client.listTools()).tools.map((tool) => tool.name).sort()).toEqual(['browser_docs', 'browser_run_code', 'browser_snapshot', 'browser_tabs']);
+    await client.callTool({ name: 'browser_run_code', arguments: { code: 'let oldBinding = 42' } });
     // A business error containing "closed" must not tear down a healthy session.
     await expect(client.readResource({ uri: 'browsermcp://closed' })).rejects.toThrow();
-    const retained = await client.callTool({ name: 'js', arguments: { code: 'oldBinding' } });
-    expect(retained.content).toMatchObject([{ type: 'text', text: expect.stringContaining('"value":42') }]);
+    const retained = await client.callTool({ name: 'browser_run_code', arguments: { code: 'oldBinding' } });
+    expect(retained.content).toMatchObject([{ type: 'text', text: expect.stringContaining('### Result\n42') }]);
     await host.close();
     fs.rmSync(firstFile);
     publish(other, 'other-browser');
-    const wrongProfile = await client.callTool({ name: 'doctor', arguments: {} });
+    const wrongProfile = await client.callTool({ name: 'browser_docs', arguments: { topic: 'status' } });
     expect(wrongProfile.content).toMatchObject([{ type: 'text', text: expect.stringContaining('host_unavailable') }]);
     activeHost = await startIpcServer(rt, { version: 'restarted', probe: async () => ({ browserId: 'late-browser', extensionResponsive: true }) });
     publish(activeHost);
     // Discovery may reconnect but must not consume the session-loss notice.
     await client.listTools();
-    const restarted = await client.callTool({ name: 'js', arguments: { code: 'let replayed = true' } });
+    const restarted = await client.callTool({ name: 'browser_run_code', arguments: { code: 'let replayed = true' } });
     expect(restarted.content).toMatchObject([{ type: 'text', text: expect.stringContaining('session_restarted') }]);
-    const fresh = await client.callTool({ name: 'js', arguments: { code: '[typeof oldBinding, typeof replayed]' } });
+    const fresh = await client.callTool({ name: 'browser_run_code', arguments: { code: '[typeof oldBinding, typeof replayed]' } });
     expect(fresh.content).toMatchObject([{ type: 'text', text: expect.stringContaining('["undefined","undefined"]') }]);
-    const interrupted = client.callTool({ name: 'js', arguments: { code: 'await new Promise(() => {})' } });
+    const interrupted = client.callTool({ name: 'browser_run_code', arguments: { code: 'await new Promise(() => {})' } });
     await expect.poll(() => [...rt.sessions.values()].some(s => s.js?.status().state === 'running')).toBe(true);
     await activeHost.close();
     expect((await interrupted).content).toMatchObject([{ type: 'text', text: expect.stringContaining('command_outcome_unknown') }]);

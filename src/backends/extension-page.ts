@@ -23,12 +23,11 @@ function isNavigationError(err: unknown): boolean {
 
 class ExtensionPage implements ExtensionRuntimePage {
   readonly session: string;
-  readonly surface: 'browser' | 'adapter';
   private readonly bridge: PageTransport;
   private readonly opts: ExtensionPageOptions;
   private _page: string | undefined;
   private _lastUrl: string | null = null;
-  /** A page bound to one tab never adopts another, including after a lazy adapter tab is created. */
+  /** A page bound to one tab never adopts another. */
   private bound: boolean;
   private closed = false;
 
@@ -36,7 +35,6 @@ class ExtensionPage implements ExtensionRuntimePage {
     this.bridge = bridge;
     this.opts = opts;
     this.session = opts.session;
-    this.surface = opts.surface;
     this._page = opts.page;
     this.bound = opts.page !== undefined;
   }
@@ -46,17 +44,14 @@ class ExtensionPage implements ExtensionRuntimePage {
 
   private sessionOpts(): Partial<Command> {
     const o = this.opts;
-    return { session: o.session, surface: o.surface };
+    return { session: o.session };
   }
-  private cmdOpts(): Partial<Command> { return { ...this.sessionOpts(), ...((this.bound || this.surface === 'adapter') && this._page !== undefined && { page: this._page }) }; }
+  private cmdOpts(): Partial<Command> { return { ...this.sessionOpts(), ...(this.bound && this._page !== undefined && { page: this._page }) }; }
 
   private async send(action: Command['action'], params: Partial<Command> = {}): Promise<{ data: unknown; page?: string }> {
     this.assertOpen();
     const result = await this.bridge.send(action, { ...this.cmdOpts(), ...params });
-    if (result.page && !this.bound) {
-      this._page = result.page;
-      if (this.surface === 'adapter') this.bound = true;
-    }
+    if (result.page && !this.bound) this._page = result.page;
     return result;
   }
 
@@ -249,7 +244,7 @@ class ExtensionPage implements ExtensionRuntimePage {
   async dialog(op: 'get' | 'accept' | 'dismiss', text?: string): Promise<{ dialog: DialogInfo | null; handled?: string }> { return (await this.send('dialog', { dialogOp: op, ...(text !== undefined && { text }), timeoutMs: 10_000 })).data as { dialog: DialogInfo | null; handled?: string }; }
   async act(spec: ActSpec): Promise<ActResult> {
     const budget = spec.timeoutMs ?? 3000;
-    const r = (await this.send('act', { act: { ...spec, timeoutMs: budget, explicitTimeout: spec.timeoutMs !== undefined }, timeoutMs: budget + 8000 })).data as ActResult;
+    const r = (await this.send('act', { act: { ...spec, timeoutMs: budget, explicitTimeout: spec.explicitTimeout ?? spec.timeoutMs !== undefined }, timeoutMs: budget + 8000 })).data as ActResult;
     // an action may navigate (link click, Enter in a form): the cached URL from goto is no longer trustworthy
     if (r.navigated) this._lastUrl = r.url ?? null; else if (spec.kind === 'click' || spec.kind === 'dblclick' || spec.kind === 'press') this._lastUrl = null;
     return r;
@@ -257,7 +252,7 @@ class ExtensionPage implements ExtensionRuntimePage {
   async setVisibility(visible: boolean): Promise<void> { await this.bridge.send('visibility', { ...this.sessionOpts(), visible }); }
 
   // ── Interactions and observations ──
-  /** Accessibility snapshot text for browser sessions and adapters. */
+  /** Accessibility snapshot text for browser sessions. */
   async aria(opts: { viewport?: boolean } = {}): Promise<string> { return String(await this.pageCall('aria', { viewport: Boolean(opts.viewport) })); }
   async expect(what: Expectation, opts: { timeoutMs?: number } = {}): Promise<CheckResult> {
     const { target, ...conditions } = what;

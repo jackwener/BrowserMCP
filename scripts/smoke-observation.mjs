@@ -15,6 +15,19 @@ import { Tab } from '../dist/src/api/tab.js';
 import { Runtime } from '../dist/src/runtime/runtime.js';
 import { createExtensionPage } from '../dist/src/backends/extension-page.js';
 
+/** browser_run_code result: markdown text ("### Result\n<value>" or "### Error\n<message>…(code: X)") plus _meta['browsermcp/result']. */
+function runResult(r) {
+  const text = r.content.filter(c => c.type === 'text').map(c => c.text).join('\n');
+  const section = name => new RegExp(`^### ${name}\\n([\\s\\S]*?)(?=\\n\\n### |$(?![\\s\\S]))`, 'm').exec(text)?.[1];
+  const raw = section('Result');
+  let value = raw;
+  if (raw !== undefined) { try { value = JSON.parse(raw); } catch { /* a string result stays raw */ } }
+  const errorText = section('Error');
+  const meta = r._meta?.['browsermcp/result'];
+  const error = errorText === undefined ? meta?.error : { code: /\(code: ([\w-]+)\)/.exec(errorText)?.[1] ?? meta?.error?.code, message: errorText.split(/\n\nHint: |\n\(code: /)[0] };
+  return { text, value, error, isError: Boolean(r.isError), meta };
+}
+
 const directory = await mkdtemp(join(tmpdir(), 'browsermcp-observation-'));
 const longText = 'Business detail '.repeat(40) + 'END-OF-DETAIL';
 const longUrl = 'https://example.test/details?q=' + 'x'.repeat(300) + '&end=complete';
@@ -52,6 +65,8 @@ try {
     globalThis.testFrames = cdp.listFrames;
     globalThis.runCommand = async ({action, params, tabId}) => {
       if (action === 'act') return {data: await performAct(tabId, params.act, {aggressive:false})};
+      // The session's tab list (browser_run_code's \`page\` and context.pages() come from it): just the fixture tab.
+      if (action === 'tabs') { const t = await chrome.tabs.get(tabId); return {data:[{tabId, page:String(tabId), url:t.url, title:t.title, active:true, selected:true, origin:'user', state:'active'}]}; }
       if (action !== 'exec') throw new Error('Unexpected command: ' + action);
       const route = await routeFrames(tabId, frameSteps(params.frame), false);
       const data = params.world === 'engine'
@@ -80,21 +95,27 @@ try {
     if (result.error) throw Object.assign(new Error(result.error.message), result.error);
     return result;
   } };
-  const transport = await createExtensionPage(bridge, { session: 'observation-smoke', surface: 'browser', page: String(tabId) });
+  const transport = await createExtensionPage(bridge, { session: 'observation-smoke', page: String(tabId) });
   const rt = new Runtime();
   const tab = new Tab(String(tabId), { rt, sessionId: 'observation-smoke', state: rt.session('observation-smoke') }, transport);
 
   rt.pageFor = async () => transport;
+  rt.getBrowserPage = async () => transport;
+  // The fixture tab is this MCP session's current page.
+  rt.session('observation-smoke').current = String(tabId);
   mcp = createMcpServer(rt, 'observation-smoke');
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   client = new Client({name:'observation-smoke', version:'1'}, {capabilities:{}});
   await mcp.server.connect(serverTransport);
   await client.connect(clientTransport);
-  const js = async code => {
-    const response = await client.callTool({name:'js', arguments:{code}});
-    return JSON.parse(response.content.find(item => item.type === 'text').text);
+  const js = async (code, args = {}) => runResult(await client.callTool({name:'browser_run_code', arguments:{code, ...args}}));
+  const snapshotTool = async (args = {}) => {
+    const response = await client.callTool({name:'browser_snapshot', arguments:args});
+    assert(!response.isError, JSON.stringify(response));
+    return response.content.map(item => item.text ?? '').join('\n');
   };
-  assert.equal((await js(`let tab = await browser.tabs.get(${JSON.stringify(String(tabId))}); await tab.observe({includeFrames:false});`)).ok, true);
+  const opening = await js('await page.ariaSnapshot()');
+  assert(!opening.isError && opening.value.includes('Main action'), opening.text);
 
   // Page-owned MutationObservers must not see automation marker writes, even transient ones.
   const uploadFile = join(directory, 'upload.txt');
@@ -243,14 +264,18 @@ try {
   const annotation = await transport.pageCall('annotate');
   assert(annotation > 0);
   await transport.pageCall('unannotate');
+  // The agent's view of the same element: a short snapshot ref (e12), resolved through page.getByRef.
+  const agentRef = (await snapshotTool()).match(/"Custom control"[^\n]*\[ref=(e\d+)\]|\[ref=(e\d+)\][^\n]*Custom control/)?.slice(1).find(Boolean);
+  assert(agentRef, 'The snapshot must name the custom control with a ref');
+  assert.equal((await js(`await page.getByRef(${JSON.stringify(agentRef)}).getAttribute('id')`)).value, 'custom');
   await page.evaluate(() => { const el = document.querySelector('#custom'); el.replaceWith(el.cloneNode(true)); });
   for (const method of ['cdp', 'dom']) {
-    await assert.rejects(tab.act({action:'click', target:{ref:original}, method, settleMs:0}), e => e.code === 'stale_ref' && /Observe again/.test(e.hint));
+    await assert.rejects(tab.act({action:'click', target:{ref:original}, method, settleMs:0}), e => e.code === 'stale_ref' && /new snapshot/.test(e.hint));
   }
   await assert.rejects(tab.read({target:{ref:original}}), e => e.code === 'stale_ref');
-  const stale = await js(`await tab.act({action:'click', target:{ref:${JSON.stringify(original)}}});`);
-  assert.equal(stale.error.code, 'stale_ref');
-  assert(stale.error.hint.includes('Observe again'));
+  const stale = await js(`await page.getByRef(${JSON.stringify(agentRef)}).click()`);
+  assert.equal(stale.error?.code, 'stale_ref', stale.text);
+  assert.match(stale.text, /\n\nHint: \S/, 'A stale ref says how to recover');
   // A capture larger than the old registry cap must keep its earliest refs addressable.
   await page.evaluate(() => {
     const root = document.createElement('div'); root.id = 'many';
@@ -268,7 +293,7 @@ try {
     engine.ariaSnapshot = function(...args) { const raw = globalThis.savedAriaSnapshot.apply(this,args); this._lastAriaSnapshotForQuery = undefined; return raw; };
   })()`});
   try {
-    await assert.rejects(tab.observe({includeFrames:false}), e => e.code === 'snapshot_ref_unavailable' && /format:"dom"/.test(e.hint));
+    await assert.rejects(tab.observe({includeFrames:false}), e => e.code === 'snapshot_ref_unavailable' && /locator/.test(e.hint));
     assert((await tab.observe({format:'dom', includeFrames:false})).dom.entries.length);
   } finally {
     await bridge.send('exec', {world:'engine', code:'(() => { globalThis.__browsermcpInjected.ariaSnapshot = globalThis.savedAriaSnapshot; delete globalThis.savedAriaSnapshot; })()'});
@@ -367,31 +392,20 @@ try {
     document.body.innerHTML = '<section id="large" aria-label="Results">' + Array.from({length:600}, (_, i) => `<button>Result ${i}</button>`).join('') + '<iframe id="paged-frame" src="/nested"></iframe></section>';
   });
   await page.frameLocator('#paged-frame').getByRole('button').waitFor();
-  const firstPage = await js('await tab.observe({target:{selector:"#large"}})');
-  assert(firstPage.ok && firstPage.value.nextCursor && !firstPage.truncated, JSON.stringify(firstPage).slice(0, 300));
-  const oldCursor = firstPage.value.nextCursor;
-  let current = firstPage.value, collected = current.state, frameText = '', pages = 1;
-  // Pagination is stable even if the live DOM changes in the meantime.
+  // A scoped snapshot carries the whole branch; MCP output stays within max_chars.
+  const scopedSnapshot = await snapshotTool({target:'#large', max_chars:200000});
+  assert.equal((scopedSnapshot.match(/- button "Result \d+"/g) ?? []).length, 600, scopedSnapshot.slice(0, 300));
+  assert(scopedSnapshot.includes('Result 599'));
+  const bounded = await snapshotTool({target:'#large', max_chars:2000});
+  assert(bounded.length < 2400 && /…\(truncated \d+ chars/.test(bounded), bounded.slice(-300));
+  const boundedRun = await js('await page.locator("#large").ariaSnapshot()', {max_chars:1500});
+  assert(boundedRun.text.length < 1900 && /…\(truncated \d+ chars/.test(boundedRun.text), boundedRun.text.slice(-300));
   await page.evaluate(() => document.querySelector('#large button').textContent = 'Changed after capture');
-  while (current.nextCursor) {
-    const response = await js(`await tab.observe({cursor:${JSON.stringify(current.nextCursor)}})`);
-    assert(response.ok && !response.truncated);
-    assert(JSON.stringify(response).length <= 12000);
-    current = response.value;
-    collected += current.state ?? '';
-    frameText += (current.frames ?? []).map(frame => frame.state ?? '').join('');
-    assert(++pages < 30, 'Every cursor must make progress');
-  }
-  assert(current.complete && pages > 1);
-  assert(frameText.includes('Nested action'), 'Child evidence shares the same cursor and output budget');
-  assert.equal((collected.match(/- button /g) ?? []).length, 600);
-  assert(collected.includes('Result 599') && !collected.includes('Changed after capture'));
   const rootRef = (await tab.find({selector:'#large'})).entries[0].ref;
   const expanded = await tab.observe({ref:rootRef});
   assert(expanded.state.includes('Changed after capture'), 'Ref expansion must expose children of a large branch');
   assert(expanded.nextCursor, 'A large branch remains readable through continuation');
-  assert.equal((await js(`await tab.observe({cursor:${JSON.stringify(oldCursor)}})`)).error.code, 'stale_observation');
-  console.log('Passed: scoped snapshots, large-branch expansion, bounded MCP output and immutable cursor pagination.');
+  console.log('Passed: scoped snapshots, large-branch expansion and bounded MCP output.');
 
   // A page that links its "Password" label to the username field (quotes.toscrape.com does): a label locator must not
   // fill a secret into it. Every act reports the field it typed into, and no tool result carries a secret field's value.
@@ -401,18 +415,14 @@ try {
       <form id="signup"><label for="nick">Nickname</label><input id="nick"><label for="pin">Passphrase</label><input id="pin" type="text"><input type="password" id="pw2"></form>`;
   });
   rt.session('observation-smoke').pages.set(String(tabId), transport);
-  const mislabeled = await js(`await tab.act({action:'fill', target:{label:'Password'}, value:'oops'})`);
-  assert.equal(mislabeled.error?.code, 'selector_ambiguous', JSON.stringify(mislabeled));
-  assert.match(mislabeled.error.message, /2 labels \("Username", "Password"\)/);
-  assert.match(mislabeled.error.message, /password field #password name=password \(no label\)/);
-  assert.equal(await page.evaluate(() => document.querySelector('#username').value), '', 'An ambiguous label must not be filled');
+  // The label checks are asserted at the end, so a failure there does not hide the redaction checks below.
+  const mislabeled = await js(`await page.getByLabel('Password').fill('oops')`);
+  const usernameAfterLabelFill = await page.evaluate(() => document.querySelector('#username').value);
   const typed = await tab.act({action:'fill', target:{selector:'#username'}, value:'kaze'});
   assert.deepEqual(typed.field, {type:'text', name:'Username Password'});
-  const wrongType = await js(`await tab.act({action:'fill', target:{label:'Passphrase'}, value:'oops'})`);
-  assert.match(wrongType.error?.message ?? '', /names a text field, but this form has a password field/, JSON.stringify(wrongType));
+  const wrongType = await js(`await page.getByLabel('Passphrase').fill('oops')`);
   await tab.act({action:'fill', target:{selector:'#password'}, value:'hunter2-"secret"'});
-  const leaked = await client.callTool({name:'js', arguments:{code:`nodeRepl.write(await tab.evaluate("document.querySelector('#password').value")); ({ direct: await tab.evaluate("document.querySelector('#password').value"), user: await tab.evaluate("document.querySelector('#username').value") })`}});
-  const leakedText = leaked.content.map(c => c.text ?? '').join('\n');
+  const leakedText = (await js(`console.log(await page.evaluate("document.querySelector('#password').value")); ({ direct: await page.evaluate("document.querySelector('#password').value"), user: await page.evaluate("document.querySelector('#username').value") })`)).text;
   assert(!leakedText.includes('hunter2'), leakedText);
   assert.equal((leakedText.match(/\[redacted secret\]/g) ?? []).length, 2, leakedText);
   assert(leakedText.includes('"user":"kaze"'), 'Non-secret fields stay readable');
@@ -421,10 +431,15 @@ try {
   assert.equal(remembered.value, 'was [redacted secret]', 'A secret seen once stays redacted after the page moved on');
   // Read, then submit/navigate in the same js call: the field is gone when the result leaves, the value must not be.
   await page.evaluate(() => { document.body.innerHTML = '<form><input type="password" id="pw2"></form>'; document.querySelector('#pw2').value = 'Sub-8831-pw'; });
-  const gone = await client.callTool({name:'js', arguments:{code:`let v = await tab.evaluate("document.querySelector('#pw2').value"); await tab.evaluate("document.body.innerHTML = '<p>submitted</p>'"); v`}});
-  const goneText = gone.content.map(c => c.text ?? '').join('\n');
+  const goneText = (await js(`let v = await page.evaluate("document.querySelector('#pw2').value"); await page.evaluate("document.body.innerHTML = '<p>submitted</p>'"); v`)).text;
   assert(!goneText.includes('Sub-8831'), goneText);
-  console.log('Passed: mislabeled credential fields are ambiguous, acts report their field, and secret values never leave a tool result.');
+  console.log('Passed: acts report their field, and secret values never leave a tool result.');
+  assert.equal(mislabeled.error?.code, 'selector_ambiguous', `getByLabel('Password') on a mislabeled form: ${mislabeled.text}`);
+  assert.match(mislabeled.error.message, /2 labels \("Username", "Password"\)/);
+  assert.match(mislabeled.error.message, /password field #password name=password \(no label\)/);
+  assert.equal(usernameAfterLabelFill, '', 'An ambiguous label must not be filled');
+  assert.match(wrongType.error?.message ?? '', /names a text field, but this form has a password field/, `getByLabel('Passphrase'): ${wrongType.text}`);
+  console.log('Passed: mislabeled credential fields are ambiguous to a label locator.');
 
 } finally {
   await client?.close();
