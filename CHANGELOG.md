@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 — 2026-12-18
 
 - fix: `browser_docs` without a topic returns the quickstart (the same text as the server instructions, for clients that do not show those to the model) before the topic list; it looked up a doc that did not exist and returned only the topics
 
