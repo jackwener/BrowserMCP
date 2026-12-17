@@ -1,3 +1,4 @@
+import { EMBEDDED_DOCS, EMBEDDED_CALLER, EMBEDDED_NOTES } from './embedded.js';
 /**
  * Docs-as-interface. A documents manifest (Codex documents.json style) decides which markdown
  * is delivered as server `instructions` and which is attached to tool results on demand.
@@ -52,7 +53,9 @@ export function readDoc(name: string): string | null {
 
 export function readDocForContext(name: string, ctx: DocContext, member?: string): string | null {
   if (!listDocs(ctx).some((entry) => entry.name === name && entry.available)) return null;
-  const source = readDoc(name);
+  const embedded = ctx.backend === 'electron' && name !== 'instructions' && EMBEDDED_DOCS[name];
+  let source = embedded || readDoc(name);
+  if (source && ctx.backend === 'electron' && name === 'instructions') source = `${source.trim()}\n\n${EMBEDDED_NOTES.replace('{{caller}}', EMBEDDED_CALLER[ctx.caller ?? 'local'])}`;
   if (!source || name !== 'api-reference' || !member) return source;
   return apiMember(member);
 }
@@ -82,18 +85,18 @@ export function applies(d: DocEntry, ctx: DocContext): boolean {
   return true;
 }
 
+/** The `included` docs that apply: what every session needs first. Server instructions start with it, and browser_docs without a topic returns it for clients that do not show server instructions to the model. */
+export function quickstart(ctx: DocContext): string {
+  return DOCS_MANIFEST.filter((d) => d.mode === 'included' && applies(d, ctx)).map((d) => readDocForContext(d.name, ctx)?.trim()).filter(Boolean).join('\n\n');
+}
+
 const instructionsCache = new Map<string, string>();
 /** Concatenate all `included` docs that apply → MCP server instructions (memoized per context). */
 export function buildInstructions(ctx: DocContext): string {
   const key = `${ctx.backend}|${ctx.caller ?? 'local'}|${[...ctx.capabilities].sort().join(',')}`;
   const cached = instructionsCache.get(key);
   if (cached !== undefined) return cached;
-  const parts: string[] = [];
-  for (const d of DOCS_MANIFEST) {
-    if (d.mode !== 'included' || !applies(d, ctx)) continue;
-    const text = readDocForContext(d.name, ctx);
-    if (text) parts.push(text.trim());
-  }
+  const parts = [quickstart(ctx)];
   const lookups = DOCS_MANIFEST.filter((d) => d.mode === 'lookup' && applies(d, ctx)).map((d) => `- \`${d.name}\`: ${d.description ?? ''}`);
   if (lookups.length) parts.push(`## More (browser_docs {topic})\n${lookups.join('\n')}\n- \`api\`: every supported member and its signature`);
   const out = parts.join('\n\n');

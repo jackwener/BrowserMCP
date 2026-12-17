@@ -10,7 +10,7 @@ import { createAgentApi, type AgentApi } from '../api/agent.js';
 import { ActionError, errorEnvelope } from '../api/errors.js';
 import { JsSession, safeStringify, type JsGuestFactory } from './js-session.js';
 import { createPwHost } from '../api/pw-host.js';
-import { buildInstructions, listDocs, readDocForContext, type DocContext } from '../docs/manifest.js';
+import { buildInstructions, listDocs, quickstart, readDocForContext, type DocContext } from '../docs/manifest.js';
 import { redactContent, redactValue } from '../shared/redact.js';
 
 type Content = Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>;
@@ -218,7 +218,7 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
   }, async ({ topic, member }) => run(async () => {
     if (topic === 'status') return ok({ ...rt.doctor(), javascript: state.js?.status() ?? { state: 'idle', generation: 0, pendingCalls: 0 } });
     const name = topic === 'api' ? 'api-reference' : topic;
-    if (!name) return ok(`${readDocForContext('quickstart', docCtx()) ?? ''}\n\nTopics:\n${listDocs(docCtx()).filter(d => d.available && d.mode !== 'included').map(d => `- ${d.name === 'api-reference' ? 'api' : d.name}${d.description ? ': ' + d.description : ''}`).join('\n')}\n- status: browser connection and JavaScript session state`);
+    if (!name) return ok(`${quickstart(docCtx())}\n\n## Topics (browser_docs {topic})\n${listDocs(docCtx()).filter(d => d.available && d.mode !== 'included').map(d => `- ${d.name === 'api-reference' ? 'api' : d.name}${d.description ? ': ' + d.description : ''}`).join('\n')}\n- status: browser connection and JavaScript session state`);
     if (member && name !== 'api-reference') throw new ActionError('invalid_args', 'member is supported only with topic "api".');
     const d = readDocForContext(name, docCtx(), member);
     if (!d) throw new ActionError('unknown_doc', `no topic "${topic}"`, 'Call browser_docs without a topic to see the topics.');

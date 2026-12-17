@@ -66,7 +66,11 @@ describe('MCP tools', () => {
 
   it('documents the API through browser_docs', async () => {
     const b = await browser();
-    expect(textOf(await b.client.callTool({ name: 'browser_docs', arguments: {} }))).toContain('Topics:');
+    const start = textOf(await b.client.callTool({ name: 'browser_docs', arguments: {} }));
+    // without a topic: the quickstart (the same text as the server instructions, for clients that do not show those) and the topics
+    expect(start).toContain('## The loop');
+    expect(start).toContain('## Topics');
+    expect(start).toMatch(/- api: /);
     expect(textOf(await b.client.callTool({ name: 'browser_docs', arguments: { topic: 'api', member: 'Page.goto' } }))).toContain('goto');
     expect(textOf(await b.client.callTool({ name: 'browser_docs', arguments: { topic: 'status' } }))).toContain('"javascript"');
     const unknown = await b.client.callTool({ name: 'browser_docs', arguments: { topic: 'nope' } });
