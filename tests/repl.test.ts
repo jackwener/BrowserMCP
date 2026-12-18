@@ -18,6 +18,21 @@ describe('persistent Node REPL', () => {
     expect(calls).toBe(1);
   });
 
+  it('runs a cell with a top-level return as a function body', async () => {
+    const s = repl();
+    expect((await s.run('const rows = await Promise.resolve([1, 2]);\nif (!rows.length) return "none";\nreturn rows.length;')).value).toBe(2);
+    // its declarations stayed local; a REPL cell's still persist
+    expect((await s.run('typeof rows')).value).toBe('undefined');
+    // a failure inside it is the cell's error; the session and its bindings survive
+    await s.run('var kept = 1');
+    const failed = await s.run('return await Promise.reject(new Error("no such element"));');
+    expect(failed.error).toMatchObject({ message: 'no such element', code: undefined });
+    expect((await s.run('kept')).value).toBe(1);
+    // a later syntax error still points at the cell's own line
+    const bad = await s.run('return 1;\nlet = ;');
+    expect(bad.error?.message).toMatch(/line 2,/);
+  });
+
   it('keeps bindings across calls and remains usable after an exception', async () => {
     const s = repl();
     expect((await s.run('let n = await Promise.resolve(3); function add(x) { return n + x }; add(2)')).value).toBe(5);

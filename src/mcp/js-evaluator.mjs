@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { locateSyntaxError } from './js-guest.mjs';
+import { asFunctionBody, FUNCTION_BODY_OFFSET, isTopLevelReturn, locateSyntaxError } from './js-guest.mjs';
 
 export async function createEvaluator() {
   const inspector = new Session();
@@ -51,13 +51,15 @@ export async function createEvaluator() {
     async evaluate(code, id) {
       const objectGroup = `cell-${id}`;
       try {
-        const result = await post('Runtime.evaluate', {
-          expression: code, contextId, objectGroup, replMode: true, awaitPromise: true,
-        });
+        const run = (expression) => post('Runtime.evaluate', { expression, contextId, objectGroup, replMode: true, awaitPromise: true });
+        let result = await run(code);
+        let offset = 0;
+        const thrown = result.exceptionDetails?.exception;
+        if (isTopLevelReturn(thrown?.className, thrown?.description)) { result = await run(asFunctionBody(code)); offset = FUNCTION_BODY_OFFSET; }
         if (result.exceptionDetails) {
           const details = result.exceptionDetails;
           const error = details.exception ? await unwrap(details.exception) : new Error(details.text);
-          if (error?.name === 'SyntaxError' && Number.isInteger(details.lineNumber)) locateSyntaxError(error, code, details.lineNumber, details.columnNumber ?? 0);
+          if (error?.name === 'SyntaxError' && Number.isInteger(details.lineNumber)) locateSyntaxError(error, code, details.lineNumber - offset, details.columnNumber ?? 0);
           return { ok: false, error };
         }
         return { ok: true, value: await unwrap(result.result) };

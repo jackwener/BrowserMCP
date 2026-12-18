@@ -59,6 +59,12 @@ describe('locator selectors built in the guest', () => {
     await expect(page.getByLabel('Name').fill(5)).rejects.toMatchObject({ code: 'invalid_args' });
     expect(calls).toHaveLength(1);
   });
+  it('runs $eval and $$eval as their locator forms', async () => {
+    const { page, calls } = setup();
+    await page.$$eval('li', (els: Element[]) => els.length);
+    await page.$eval('h1', (el: Element) => el.textContent);
+    expect(calls.map(c => [c.op, c.payload.kind ?? c.payload.action, c.payload.target?.selector ?? c.payload.selector])).toEqual([['query', undefined, 'li'], ['query', undefined, 'h1 >> nth=0']]);
+  });
 });
 
 describe('the guard', () => {

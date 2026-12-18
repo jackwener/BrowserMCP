@@ -7,7 +7,7 @@
 - `page` is this session's current tab at the start of every call. With no tab yet, `await page.goto(url)` opens one. Pages you open appear in the user's browser as background tabs in a group named after the session (`await session.name('Flight search')`).
 - The user's own tabs: `await user.tabs({ query: 'github' })` finds them (substring of URL or title), `await user.claim({ tabId })` or `user.claim({ active: true })` makes one your `page`. It is the user's tab: do not close it unless asked.
 - Finish with `browser_tabs {action:"finish"}` or `await session.finish({ keep: [{ page, as: 'deliverable' }] })`. Pages you opened close, borrowed tabs go back to the user as they are, `deliverable` pages stay open for the user.
-- The REPL: top-level `await`; variables persist across calls (keep large data in them and return only what the next decision needs); the last expression is the result; `console.log` prints; `reset: true` clears variables, not tabs.
+- The REPL: top-level `await`; variables persist across calls (keep large data in them and return only what the next decision needs); the result is the last expression, or what a top-level `return` returns (such a cell runs as a function, so its own variables do not persist); `console.log` prints; `reset: true` clears variables, not tabs.
 
 ## Results
 

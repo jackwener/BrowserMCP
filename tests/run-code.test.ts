@@ -69,6 +69,7 @@ describe('MCP tools', () => {
     const start = textOf(await b.client.callTool({ name: 'browser_docs', arguments: {} }));
     // without a topic: the guide (SKILL.md's body, for clients without the Skills extension) and the topics
     expect(start).toContain('## The session');
+    expect(textOf(await b.client.callTool({ name: 'browser_docs', arguments: { topic: 'browser' } }))).toBe(start);
     expect(start).toContain('## Topics');
     expect(start).toMatch(/- api: /);
     expect(textOf(await b.client.callTool({ name: 'browser_docs', arguments: { topic: 'api', member: 'Page.goto' } }))).toContain('goto');

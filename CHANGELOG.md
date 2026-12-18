@@ -5,6 +5,9 @@
 - feat: the agent guide is an Agent Skill, `browser`, served through the MCP Skills extension (SEP-2640, `io.modelcontextprotocol/skills`): `skill://browser/SKILL.md` with the topics under `references/`. Clients with skill support (Claude Code, Claude, VS Code) list it and load it when the model needs it; the stdio launcher serves it even before Chrome connects. `browser_docs` returns the same files to other clients
 - change: server instructions are only what every call needs (the tools, the rules, a pointer to the skill), about 1.2 KB instead of 4.9 KB; Claude Code cut the old ones at 4096 characters, dropping the end of the safety rules. The new guide (`docs/guide.md`) says only what differs from Playwright and teaches by examples; `safety.md` is merged into the instructions
 - breaking: the `browsermcp://docs/{name}` resources and the `browse` prompt are removed; the skill replaces them
+- feat: a cell may end in `return value` (or return early), as models write it: V8 rejects a top-level return while parsing, before anything runs, so such a cell runs again as an async function body; its own variables do not persist. In the eval this was the most common first-call error once the instructions stopped warning against it
+- feat: `browser_docs` answers `topic: "browser"` (the skill's name) with the guide
+- feat: `page.$eval` / `page.$$eval` (and on frames) work, as `locator(selector).first().evaluate` / `locator(selector).evaluateAll`
 - deps: MCP TypeScript SDK 2.6
 
 ## 0.1.1 — 2026-12-18

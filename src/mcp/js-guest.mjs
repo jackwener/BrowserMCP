@@ -17,15 +17,24 @@ export const realmTypes = {
 import { createPlaywright } from './js-playwright.mjs';
 
 const NODE_GLOBAL = /^(require|process|Buffer|__dirname|__filename|module|exports) is not defined/;
-export const errorData = (e, opts = {}) => ({ name: e?.name ?? 'Error', message: e?.message ?? String(e), stack: e?.stack, code: e?.code, hint: e?.hint ?? (e?.name === 'SyntaxError' && /Illegal return statement/.test(e.message)
-  ? 'This cell runs at REPL top level. Replace `return value;` with `value;` (the last expression is the result) or use console.log(value). `return` is valid inside functions, and in the `async (page) => { … }` form.'
-  : e?.name === 'ReferenceError' && /^(browser|tab|helper|agent) is not defined/.test(e.message)
+export const errorData = (e, opts = {}) => ({ name: e?.name ?? 'Error', message: e?.message ?? String(e), stack: e?.stack, code: e?.code, hint: e?.hint ?? (e?.name === 'ReferenceError' && /^(browser|tab|helper|agent) is not defined/.test(e.message)
     ? '`page` is the current tab, a Playwright Page; `context` is its BrowserContext. Borrow a tab the user has open with await user.claim({active:true}); list them with await user.tabs().'
   : e?.name === 'TypeError' && /\.then is not a function|is not iterable/.test(e.message) && /locator|getBy/.test(e.stack ?? '')
     ? 'Locators are built synchronously (page.getByRole(...)), and their actions and reads return promises: await locator.click(), await locator.innerText().'
   : e?.name === 'ReferenceError' && opts.web && NODE_GLOBAL.test(e.message)
     ? 'A remote session runs JavaScript in a browser sandbox, without Node (require, process, Buffer, files). Use web APIs (TextEncoder, atob/btoa, crypto, URL) and page, context; run page code with page.evaluate.'
   : undefined), data: e?.data });
+
+/**
+ * Models often write a cell as a function body, ending in `return value;`. V8 rejects a top-level return while parsing,
+ * before anything runs, so the cell can safely run again as the body of an async function: its result is what it
+ * returns, and its declarations stay local to that run.
+ */
+export const isTopLevelReturn = (className, description) => className === 'SyntaxError' && /Illegal return statement/.test(description ?? '');
+// Awaited at REPL top level, so a rejection is the cell's error like any other, not an unhandled rejection that ends the worker.
+export const asFunctionBody = (code) => `await (async () => {\n${code}\n})()`;
+/** Lines the function-body wrapper adds before the cell's first line. */
+export const FUNCTION_BODY_OFFSET = 1;
 
 /** Point a syntax error at the cell's own line, with two lines of context on each side. */
 export function locateSyntaxError(error, code, line, column) {

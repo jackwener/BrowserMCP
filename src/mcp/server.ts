@@ -118,7 +118,7 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
     : '';
   server.registerTool('browser_run_code', {
     title: 'Run browser code',
-    description: `Run JavaScript against the user's real, logged-in browser. \`page\` is a Playwright Page (this session's current tab; \`await page.goto(url)\` opens one when there is none) — use Playwright's API as you know it: page.getByRole(...).click(), locator.fill(), page.evaluate(fn, arg), page.ariaSnapshot(), page.waitForURL(...). Also bound: \`context\` (BrowserContext), \`expect\` (@playwright/test assertions), \`user\` (the user's own open tabs: user.tabs(), user.claim({active:true}) borrows one as \`page\`), \`session\` (session.finish(), session.keep(page))${pendingApi ? ', `pending` (dialogs, file choosers and prompts the browser waits on)' : ''}, \`chrome\` (chrome.* extension APIs). A persistent REPL: top-level await, variables persist across calls, the last expression is the result (no top-level return), console.log prints. Also accepts \`async (page) => { … }\`. Unsupported Playwright members fail with not_supported. Refs from a snapshot ([ref=e12]) work as page.getByRef('e12') or page.locator('aria-ref=e12').${sandbox}`,
+    description: `Run JavaScript against the user's real, logged-in browser. \`page\` is a Playwright Page (this session's current tab; \`await page.goto(url)\` opens one when there is none) — use Playwright's API as you know it: page.getByRole(...).click(), locator.fill(), page.evaluate(fn, arg), page.ariaSnapshot(), page.waitForURL(...). Also bound: \`context\` (BrowserContext), \`expect\` (@playwright/test assertions), \`user\` (the user's own open tabs: user.tabs(), user.claim({active:true}) borrows one as \`page\`), \`session\` (session.finish(), session.keep(page))${pendingApi ? ', `pending` (dialogs, file choosers and prompts the browser waits on)' : ''}, \`chrome\` (chrome.* extension APIs). A persistent REPL: top-level await, variables persist across calls, the result is the last expression or what a top-level \`return\` returns (a cell with \`return\` runs as a function, so its variables stay local), console.log prints. Also accepts \`async (page) => { … }\`. Unsupported Playwright members fail with not_supported. Refs from a snapshot ([ref=e12]) work as page.getByRef('e12') or page.locator('aria-ref=e12').${sandbox}`,
     inputSchema: {
       code: z.string().describe('JavaScript to run, e.g. `await page.getByRole("button", { name: "Save" }).click()`'),
       timeout_ms: z.number().int().min(1).max(1_800_000).default(300_000),
@@ -220,7 +220,8 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
     annotations: { readOnlyHint: true },
   }, async ({ topic, member }) => run(async () => {
     if (topic === 'status') return ok({ ...rt.doctor(), javascript: state.js?.status() ?? { state: 'idle', generation: 0, pendingCalls: 0 } });
-    const name = topic === 'api' ? 'api-reference' : topic;
+    // The guide answers to the skill's name too: models that saw the skill ask for it by name.
+    const name = topic === 'api' ? 'api-reference' : topic && ['browser', 'guide', 'skill', 'SKILL.md'].includes(topic) ? undefined : topic;
     if (!name) return ok(`${guide(docCtx())}\n\n## Topics (browser_docs {topic})\n${topics(docCtx()).map(d => `- ${d.name === 'api-reference' ? 'api' : d.name}${d.description ? ': ' + d.description : ''}`).join('\n')}\n- status: browser connection and JavaScript session state`);
     if (member && name !== 'api-reference') throw new ActionError('invalid_args', 'member is supported only with topic "api".');
     const d = readDocForContext(name, docCtx(), member);

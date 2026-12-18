@@ -89,8 +89,6 @@ function guard(object, cls, label, alternatives = {}) {
 const PAGE_ALTERNATIVES = {
   $: 'Use page.locator(selector) — locators are the supported element API.',
   $$: 'Use page.locator(selector).all().',
-  $eval: 'Use page.locator(selector).evaluate(fn, arg).',
-  $$eval: 'Use page.locator(selector).evaluateAll(fn, arg).',
   evaluateHandle: 'Use page.evaluate(fn, arg); it returns JSON-serializable values.',
   waitForNavigation: 'Use page.waitForURL(url) or page.waitForLoadState().',
   route: 'Request interception is not available on the user\'s live browser. Read traffic with page.requests().',
@@ -233,6 +231,9 @@ export function createPlaywright({ host, emitImage, toBytes }) {
 
     // locators
     locator(selector, options) { return locatorFor(this, [], selectorOf(selector, 'page.locator'), options); }
+    // Playwright's older element shortcuts, which models still write: the same as the locator forms.
+    async $eval(selector, fn, arg) { return this.locator(selector).first().evaluate(fn, arg); }
+    async $$eval(selector, fn, arg) { return this.locator(selector).evaluateAll(fn, arg); }
     getByRole(role, options = {}) { return this.locator(getByRoleSelector(role, options)); }
     getByText(text, options = {}) { return this.locator(getByTextSelector(text, options)); }
     getByLabel(text, options = {}) { return this.locator(getByLabelSelector(text, options)); }
@@ -369,6 +370,9 @@ export function createPlaywright({ host, emitImage, toBytes }) {
     async goto(url, options) { if (this._route.length) throw apiError('not_supported', 'frame.goto() on a child frame is not supported.', 'Navigate the page, or evaluate location.assign(url) in the frame.'); return this._page.goto(url, options); }
     async waitForTimeout(timeout) { return this._page.waitForTimeout(timeout); }
     locator(selector, options) { return locatorFor(this._page, this._route, selectorOf(selector, 'frame.locator'), options); }
+    // Playwright's older element shortcuts, which models still write: the same as the locator forms.
+    async $eval(selector, fn, arg) { return this.locator(selector).first().evaluate(fn, arg); }
+    async $$eval(selector, fn, arg) { return this.locator(selector).evaluateAll(fn, arg); }
     getByRole(role, options = {}) { return this.locator(getByRoleSelector(role, options)); }
     getByText(text, options = {}) { return this.locator(getByTextSelector(text, options)); }
     getByLabel(text, options = {}) { return this.locator(getByLabelSelector(text, options)); }
