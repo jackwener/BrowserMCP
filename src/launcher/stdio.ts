@@ -3,10 +3,13 @@
  * Proxies to the Chrome-spawned host, which owns the runtime.
  */
 import type { Client } from '@modelcontextprotocol/client';
-import { Server } from '@modelcontextprotocol/server';
+import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
+import { McpServer, type Server } from '@modelcontextprotocol/server';
+import type { SkillSource } from '@modelcontextprotocol/server/ext/skills';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { connectHost, HostConnectionError, readConfig, type HostConnection } from '../host/state.js';
-import { buildInstructions } from '../docs/manifest.js';
+import { buildInstructions, type DocContext } from '../docs/manifest.js';
+import { browserSkillSource, skillsExtension } from '../docs/skill.js';
 import { localCatalog } from '../mcp/catalog.js';
 
 export async function runStdio(opts: { version: string }): Promise<void> {
@@ -29,7 +32,6 @@ async function proxyToHost(version: string, log: (m: string) => void): Promise<v
   const wire = (c: Client): void => {
     c.setNotificationHandler('notifications/tools/list_changed', async () => { await server.sendToolListChanged().catch(() => {}); });
     c.setNotificationHandler('notifications/resources/list_changed', async () => { await server.sendResourceListChanged().catch(() => {}); });
-    c.setNotificationHandler('notifications/prompts/list_changed', async () => { await server.sendPromptListChanged().catch(() => {}); });
     c.setNotificationHandler('notifications/message', async (n) => { await server.sendLoggingMessage(n.params).catch(() => {}); });
   };
   const connectOnce = async (): Promise<HostConnection> => {
@@ -71,16 +73,29 @@ async function proxyToHost(version: string, log: (m: string) => void): Promise<v
     content: [{ type: 'text' as const, text: JSON.stringify({ ok: false, error: { code, message, ...(hint && { hint }), retryable } }) }], isError: true,
   });
 
-  server = new Server({ name: 'browsermcp', version }, {
-    capabilities: { tools: { listChanged: true }, resources: { listChanged: true }, prompts: { listChanged: true }, logging: {} },
-    instructions: buildInstructions({ backend: 'extension', capabilities: [] }),
-  });
-
-  const discover = async <T>(upstream: (c: Client) => Promise<T>, offline: T): Promise<T> => {
+  const discover = async <T>(upstream: (c: Client) => Promise<T>, offline: () => T | Promise<T>): Promise<T> => {
     try { return await via(upstream); }
-    catch (err) { if (!(err instanceof HostConnectionError)) throw err; return offline; }
+    catch (err) { if (!(err instanceof HostConnectionError)) throw err; return offline(); }
   };
-  server.setRequestHandler('tools/list', async (r) => discover((c) => c.listTools(r.params), catalog.tools));
+  // The `browser` skill comes from the host, whose docs follow the connected browser's features. Before the host is
+  // up, the launcher serves the same files for the extension backend from its own copy of the docs.
+  const offlineCtx: DocContext = { backend: 'extension', capabilities: [] };
+  const offlineSkill = browserSkillSource(() => offlineCtx);
+  const skills: SkillSource = {
+    list: (params, ctx) => discover(async (c) => ({ skills: (await new SkillsClient(c).list()).skills }), () => offlineSkill.list(params, ctx)),
+    get: (uri, ctx) => discover(async (c) => (await new SkillsClient(c).get(uri)).skill, () => offlineSkill.get(uri, ctx)),
+    read: (uri, ctx) => discover(async (c) => {
+      const [content] = (await c.readResource({ uri })).contents;
+      if (!content) return undefined;
+      return 'text' in content ? { text: content.text, mimeType: content.mimeType } : { bytes: Buffer.from(content.blob, 'base64'), mimeType: content.mimeType };
+    }, () => offlineSkill.read(uri, ctx)),
+  };
+  server = new McpServer({ name: 'browsermcp', version }, {
+    capabilities: { tools: { listChanged: true }, resources: { listChanged: true }, logging: {} },
+    instructions: buildInstructions(offlineCtx),
+    extensions: [skillsExtension(skills)],
+  }).server;
+  server.setRequestHandler('tools/list', async (r) => discover((c) => c.listTools(r.params), () => catalog.tools));
   // Long browser ops can run up to 30 min. Forward the client's progress token and abort signal so the host's progress
   // notifications reach the client and cancellation reaches the host. Never replay a call after losing its outcome.
   server.setRequestHandler('tools/call', async (r, ctx) => {
@@ -107,11 +122,6 @@ async function proxyToHost(version: string, log: (m: string) => void): Promise<v
       throw err;
     }
   });
-  server.setRequestHandler('resources/list', async (r) => discover((c) => c.listResources(r.params), catalog.resources));
-  server.setRequestHandler('resources/templates/list', async (r) => discover((c) => c.listResourceTemplates(r.params), catalog.resourceTemplates));
-  server.setRequestHandler('resources/read', async (r) => via((c) => c.readResource(r.params)));
-  server.setRequestHandler('prompts/list', async (r) => discover((c) => c.listPrompts(r.params), catalog.prompts));
-  server.setRequestHandler('prompts/get', async (r) => via((c) => c.getPrompt(r.params)));
 
   const transport = new StdioServerTransport();
   // MCP clients commonly cache tools/list. Notify them when the Chrome-owned host

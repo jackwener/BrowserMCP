@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- feat: the agent guide is an Agent Skill, `browser`, served through the MCP Skills extension (SEP-2640, `io.modelcontextprotocol/skills`): `skill://browser/SKILL.md` with the topics under `references/`. Clients with skill support (Claude Code, Claude, VS Code) list it and load it when the model needs it; the stdio launcher serves it even before Chrome connects. `browser_docs` returns the same files to other clients
+- change: server instructions are only what every call needs (the tools, the rules, a pointer to the skill), about 1.2 KB instead of 4.9 KB; Claude Code cut the old ones at 4096 characters, dropping the end of the safety rules. The new guide (`docs/guide.md`) says only what differs from Playwright and teaches by examples; `safety.md` is merged into the instructions
+- breaking: the `browsermcp://docs/{name}` resources and the `browse` prompt are removed; the skill replaces them
+- deps: MCP TypeScript SDK 2.6
+
 ## 0.1.1 — 2026-12-18
 
 - fix: `browser_docs` without a topic returns the quickstart (the same text as the server instructions, for clients that do not show those to the model) before the topic list; it looked up a doc that did not exist and returned only the topics

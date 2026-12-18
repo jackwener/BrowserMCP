@@ -150,7 +150,7 @@ Chrome updates the store extension independently. If the old host is still runni
 | Launcher | `~/.browsermcp/bin/browsermcp-launcher` (`.cmd` on Windows) |
 | Native Messaging host | `com.browsermcp.host` |
 | MCP client entry | `browsermcp` |
-| MCP resource URIs | `browsermcp://docs/{name}` |
+| MCP skill | `skill://browser/SKILL.md` (MCP Skills extension) |
 
 Install the matching updated extension and run `browsermcp setup` to register this host and launcher. Old directories, environment variables, and client entries are not migrated. Remove obsolete client entries manually. The new extension storage keys start fresh, including the browser ID; choose a new ID with `browsermcp doctor --json` if selecting a particular profile.
 

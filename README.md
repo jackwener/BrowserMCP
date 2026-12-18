@@ -82,7 +82,9 @@ The agent gets four tools:
 | `browser_run_code` | Runs JavaScript with **Playwright's API**: `page` is the current tab, with `context` and `expect`; plus `user` (the user's own tabs), `session` (finish, keep), `chrome` (chrome.* APIs) |
 | `browser_snapshot` | The current page as an accessibility tree with refs (`[ref=e12]`) |
 | `browser_tabs` | This session's pages and the user's open tabs: list, new, select (borrow), close, release, finish |
-| `browser_docs` | The API reference, topics, and connection status |
+| `browser_docs` | The guide, the API reference, topics, and connection status |
+
+Agent-facing docs come in three layers, each written once: short server instructions (always in context: the tools, the rules, a pointer to the guide); the `browser` skill, served through the [MCP Skills extension](https://modelcontextprotocol.io/extensions/skills/overview) (`skill://browser/SKILL.md` with topics under `references/`), which clients such as Claude Code load when the model needs it; and `browser_docs`, which returns the same guide and topics to clients without skill support.
 
 ```js
 await page.goto('https://news.ycombinator.com/newest');
@@ -94,7 +96,7 @@ stories.slice(0, 10);
 
 Models already know Playwright, so they write this correctly the first time; what this runtime does not implement fails with `not_supported` and names the alternative. Variables persist across calls; one call can do many steps. To work in a tab the user has open: `await user.claim({ active: true })` makes it `page`. Finish with `browser_tabs {action:"finish"}`: pages the agent opened close, borrowed tabs go back to the user.
 
-See the [instructions the agent gets](docs/instructions.md), the [API reference](docs/api-reference.md) (generated from Playwright's own types) and [pages and tabs](docs/tabs.md).
+See the [instructions the agent always gets](docs/instructions.md), the [guide](docs/guide.md) (the skill), the [API reference](docs/api-reference.md) (generated from Playwright's own types) and [pages and tabs](docs/tabs.md).
 
 ## How it works
 
@@ -120,7 +122,8 @@ The extension requests browser permissions including `debugger`, `cookies`, and 
 |---|---|
 | [Installation and configuration](docs/setup.md) | Source installs, browser profiles, local connections, settings, troubleshooting |
 | [中文指南](docs/guide.zh-CN.md) | Chinese project overview and detailed usage |
-| [Agent instructions](docs/instructions.md) | What the agent is told: tools, the loop, good practice |
+| [Agent instructions](docs/instructions.md) | What the agent is always told: tools and rules |
+| [Agent guide](docs/guide.md) | The `browser` skill: what differs from Playwright, with examples |
 | [API reference](docs/api-reference.md) | Supported Playwright members and BrowserMCP's objects (generated) |
 | [Pages and tabs](docs/tabs.md) | The current page, borrowing user tabs, popups, finishing |
 | [Errors](docs/errors.md) | Error codes and recovery |

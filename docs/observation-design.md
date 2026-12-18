@@ -34,7 +34,7 @@ Keep the existing REPL and MCP entrypoints. Add options to the existing Tab meth
 - Capability probing preserves main-frame ARIA on older extensions and returns an explicit warning. A scoped read must never silently execute in the main document when an older edge ignores the frame field. Only the unavailable new capability requires an extension update.
 - No early clipping of long ARIA labels or URLs. Branch collapsing happens only in the model-facing copy; exact target reads bypass preview clipping. MCP/REPL output budgets still apply and can be handled by keeping results in REPL variables and selecting fields.
 
-Runtime instructions and the REPL quickstart explain the observation choices. The generated API reference includes the new return types and overloads, accessible via `docs_get` without repository access.
+Runtime instructions and the REPL quickstart explain the observation choices. The generated API reference includes the new return types and overloads, accessible via `browser_docs {topic:"api"}` and the `browser` skill without repository access.
 
 ## Validation
 

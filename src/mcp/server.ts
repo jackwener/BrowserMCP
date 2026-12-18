@@ -1,16 +1,17 @@
 import { getPackageVersion } from '../version.js';
 /**
- * MCP server per session: REPL entry, snapshot, tabs, docs, resources (docs) and prompts — all backed by the same
+ * MCP server per session: four tools and the `browser` skill (MCP Skills extension) — all backed by the same
  * object model.
  */
-import { McpServer, ResourceTemplate } from '@modelcontextprotocol/server';
+import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import type { Runtime, ChangeSummary } from '../runtime/runtime.js';
 import { createAgentApi, type AgentApi } from '../api/agent.js';
 import { ActionError, errorEnvelope } from '../api/errors.js';
 import { JsSession, safeStringify, type JsGuestFactory } from './js-session.js';
 import { createPwHost } from '../api/pw-host.js';
-import { buildInstructions, listDocs, quickstart, readDocForContext, type DocContext } from '../docs/manifest.js';
+import { buildInstructions, guide, listDocs, readDocForContext, topics, type DocContext } from '../docs/manifest.js';
+import { browserSkills } from '../docs/skill.js';
 import { redactContent, redactValue } from '../shared/redact.js';
 
 type Content = Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>;
@@ -52,8 +53,10 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
   state.caller = remote ? 'remote' : 'local';
   const docCtx = (): DocContext => ({ backend: rt.backend(), capabilities: rt.features(), ...(remote && { caller: 'remote' as const }) });
   const server = new McpServer({ name: 'browsermcp', version: opts.version ?? getPackageVersion() }, {
-    capabilities: { tools: { listChanged: true }, resources: { listChanged: true }, prompts: {}, logging: {} },
+    capabilities: { tools: { listChanged: true }, resources: { listChanged: true }, logging: {} },
     instructions: buildInstructions(docCtx()),
+    // The docs again as the `browser` skill, for clients with the MCP Skills extension.
+    extensions: [browserSkills(docCtx)],
   });
 
   // Every tool result leaves through here, so secret field values are removed here once, whatever code read them.
@@ -212,19 +215,20 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
 
   server.registerTool('browser_docs', {
     title: 'Read the docs',
-    description: 'No topic: the quickstart and the topic list. topic "api": every supported Playwright member and the BrowserMCP objects. topic "status": browser connection and JavaScript session state.',
+    description: 'No topic: the guide (what differs from Playwright) and the topic list. topic "api": every supported Playwright member and the BrowserMCP objects. topic "status": browser connection and JavaScript session state.',
     inputSchema: { topic: z.string().optional(), member: z.string().optional().describe('with topic "api": one class or member, e.g. Locator or Page.goto') },
     annotations: { readOnlyHint: true },
   }, async ({ topic, member }) => run(async () => {
     if (topic === 'status') return ok({ ...rt.doctor(), javascript: state.js?.status() ?? { state: 'idle', generation: 0, pendingCalls: 0 } });
     const name = topic === 'api' ? 'api-reference' : topic;
-    if (!name) return ok(`${quickstart(docCtx())}\n\n## Topics (browser_docs {topic})\n${listDocs(docCtx()).filter(d => d.available && d.mode !== 'included').map(d => `- ${d.name === 'api-reference' ? 'api' : d.name}${d.description ? ': ' + d.description : ''}`).join('\n')}\n- status: browser connection and JavaScript session state`);
+    if (!name) return ok(`${guide(docCtx())}\n\n## Topics (browser_docs {topic})\n${topics(docCtx()).map(d => `- ${d.name === 'api-reference' ? 'api' : d.name}${d.description ? ': ' + d.description : ''}`).join('\n')}\n- status: browser connection and JavaScript session state`);
     if (member && name !== 'api-reference') throw new ActionError('invalid_args', 'member is supported only with topic "api".');
     const d = readDocForContext(name, docCtx(), member);
     if (!d) throw new ActionError('unknown_doc', `no topic "${topic}"`, 'Call browser_docs without a topic to see the topics.');
     return ok(d);
   }));
 
+  // The skill's files follow the browser's features; tell clients the resources changed so they fetch it again.
   const onFeaturesChanged = (): void => { if (server.isConnected()) server.sendResourceListChanged(); };
   rt.on('features-changed', onFeaturesChanged);
   const onLog = (msg: string): void => { if (server.isConnected()) void server.sendLoggingMessage({ level: 'info', logger: 'browsermcp', data: redactValue(msg, rt.allSecrets()) }).catch(() => {}); };
@@ -236,15 +240,6 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
     void server.sendLoggingMessage({ level: 'info', logger: 'browser', data: redactValue(e, rt.allSecrets()) }).catch(() => {});
   };
   rt.on('browser-event', onBrowserEvent);
-
-  // ── resources ──
-  server.registerResource('docs', new ResourceTemplate('browsermcp://docs/{name}', { list: async () => ({ resources: listDocs(docCtx()).filter((d) => d.available).map((d) => ({ uri: `browsermcp://docs/${d.name}`, name: d.name, description: d.description, mimeType: 'text/markdown' })) }) }), { title: 'Documentation', description: 'Agent-facing docs' }, async (uri, { name }) => {
-    if (!listDocs(docCtx()).some((entry) => entry.name === String(name) && entry.available)) throw new ActionError('unknown_doc', `no available doc "${String(name)}"`);
-    return { contents: [{ uri: uri.href, mimeType: 'text/markdown', text: readDocForContext(String(name), docCtx()) ?? `no doc ${String(name)}` }] };
-  });
-
-  // ── prompts ──
-  server.registerPrompt('browse', { title: 'Browse a site for a goal', description: 'Use the browser to reach a goal, then finish.', argsSchema: { goal: z.string(), url: z.string().optional() } }, ({ goal, url }) => ({ messages: [{ role: 'user', content: { type: 'text', text: `Goal: ${goal}${url ? `\nStart at: ${url}` : ''}\n\n1. Drive the page with browser_run_code (Playwright's page API); browser_snapshot shows what is on the page with refs.\n2. Finish with browser_tabs {action:"finish"}, keeping only pages the user should see.` } }] }));
 
   return {
     server, api,

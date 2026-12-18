@@ -13,12 +13,7 @@ export async function localCatalog(version: string) {
   try {
     await session.server.connect(serverTransport);
     await client.connect(clientTransport);
-    return {
-      tools: await client.listTools(),
-      resources: await client.listResources(),
-      resourceTemplates: await client.listResourceTemplates(),
-      prompts: await client.listPrompts(),
-    };
+    return { tools: await client.listTools() };
   } finally {
     await client.close().catch(() => {});
     await session.server.close().catch(() => {});

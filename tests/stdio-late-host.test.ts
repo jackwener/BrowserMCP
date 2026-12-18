@@ -6,6 +6,7 @@ import { spawnSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import { Runtime } from '../src/runtime/runtime.js';
 import { startIpcServer } from '../src/host/ipc.js';
 
@@ -31,7 +32,11 @@ describe('stdio launcher when Chrome starts later', () => {
 
     expect(client.getInstructions()).toContain('BrowserMCP');
     expect((await client.listTools()).tools.map((tool) => tool.name).sort()).toEqual(['browser_docs', 'browser_run_code', 'browser_snapshot', 'browser_tabs']);
-    expect((await client.listResources()).resources.some((resource) => resource.uri.startsWith('browsermcp://docs/'))).toBe(true);
+    // The `browser` skill is served before the host is up, from the launcher's own copy of the docs.
+    const skills = new SkillsClient(client);
+    const [offlineSkill] = (await skills.list()).skills;
+    expect(offlineSkill.uri).toBe('skill://browser/SKILL.md');
+    expect((await skills.read(offlineSkill)).verified).toBe(true);
     const offline = await client.callTool({ name: 'browser_run_code', arguments: { code: 'await page.goto("https://example.com")' } });
     expect(offline.isError).toBe(true);
     expect(offline.content).toMatchObject([{ type: 'text', text: expect.stringContaining('host_unavailable') }]);
@@ -77,6 +82,9 @@ describe('stdio launcher when Chrome starts later', () => {
     } finally { clearTimeout(timeout); }
     const online = await client.callTool({ name: 'browser_docs', arguments: { topic: 'status' } });
     expect(online.isError).not.toBe(true);
+    // Once the host is up the skill comes from it, files verified against the host's entry.
+    const [onlineSkill] = (await skills.list()).skills;
+    expect((await skills.read(onlineSkill, 'references/tabs.md')).verified).toBe(true);
     expect(fs.existsSync(staleFile)).toBe(false);
     expect(fs.existsSync(staleDir)).toBe(false);
     expect(rt.sessions.size).toBe(1);

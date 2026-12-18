@@ -1,6 +1,10 @@
 /**
- * Docs-as-interface. A documents manifest (Codex documents.json style) decides which markdown
- * is delivered as server `instructions` and which is attached to tool results on demand.
+ * Docs-as-interface, in three layers, each written once:
+ * - `included`: the server instructions, always in context, so kept to what every call needs (well under the
+ *   4096 characters Claude Code shows) and a pointer to the guide.
+ * - `skill`: the guide, loaded when the model wants it: SKILL.md of the `browser` skill (MCP Skills extension),
+ *   and browser_docs without a topic for clients without skills.
+ * - `model` / `lookup`: topics, the skill's references/ and browser_docs {topic}.
  * Docs are static files bundled with the server, so disk reads are memoized.
  */
 import fs from 'node:fs';
@@ -8,7 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BROWSER_CAPABILITIES } from './surface.js';
 
-export type DocMode = 'included' | 'model' | 'lookup';
+export type DocMode = 'included' | 'skill' | 'model' | 'lookup';
 export interface DocEntry {
   name: string;
   mode: DocMode;
@@ -20,11 +24,11 @@ export interface DocContext { backend: 'extension' | 'electron' | 'none'; capabi
 
 export const DOCS_MANIFEST: DocEntry[] = [
   { name: 'instructions', mode: 'included' },
-  { name: 'safety', mode: 'included' },
+  { name: 'guide', mode: 'skill' },
   { name: 'api-reference', mode: 'model', description: 'every supported Playwright member and the BrowserMCP objects (user, session, pending, chrome, webmcp)' },
   { name: 'tabs', mode: 'lookup', description: 'the current page, the user\'s tabs, popups, and finishing' },
   { name: 'errors', mode: 'lookup', description: 'error codes and what to do for each' },
-  ...BROWSER_CAPABILITIES.filter((entry) => entry.doc).map((entry): DocEntry => ({ name: entry.doc!, mode: 'model', when: { capabilities: [entry.id] } })),
+  ...BROWSER_CAPABILITIES.filter((entry) => entry.doc).map((entry): DocEntry => ({ name: entry.doc!, mode: 'model', description: entry.description, when: { capabilities: [entry.id] } })),
   { name: 'troubleshooting', mode: 'lookup', description: 'read when the browser connection fails' },
 ];
 
@@ -82,21 +86,23 @@ export function applies(d: DocEntry, ctx: DocContext): boolean {
   return true;
 }
 
-/** The `included` docs that apply: what every session needs first. Server instructions start with it, and browser_docs without a topic returns it for clients that do not show server instructions to the model. */
-export function quickstart(ctx: DocContext): string {
-  return DOCS_MANIFEST.filter((d) => d.mode === 'included' && applies(d, ctx)).map((d) => readDocForContext(d.name, ctx)?.trim()).filter(Boolean).join('\n\n');
+/** The guide: SKILL.md's body, and browser_docs without a topic. */
+export function guide(ctx: DocContext): string {
+  return DOCS_MANIFEST.filter((d) => d.mode === 'skill' && applies(d, ctx)).map((d) => readDocForContext(d.name, ctx)?.trim()).filter(Boolean).join('\n\n');
+}
+
+/** Topics: everything after the guide, as the skill's references/ and browser_docs {topic}. */
+export function topics(ctx: DocContext): Array<DocEntry & { available: boolean }> {
+  return listDocs(ctx).filter((d) => d.available && (d.mode === 'model' || d.mode === 'lookup'));
 }
 
 const instructionsCache = new Map<string, string>();
-/** Concatenate all `included` docs that apply → MCP server instructions (memoized per context). */
+/** The `included` docs that apply → MCP server instructions (memoized per context). */
 export function buildInstructions(ctx: DocContext): string {
   const key = `${ctx.backend}|${ctx.caller ?? 'local'}|${[...ctx.capabilities].sort().join(',')}`;
   const cached = instructionsCache.get(key);
   if (cached !== undefined) return cached;
-  const parts = [quickstart(ctx)];
-  const lookups = DOCS_MANIFEST.filter((d) => d.mode === 'lookup' && applies(d, ctx)).map((d) => `- \`${d.name}\`: ${d.description ?? ''}`);
-  if (lookups.length) parts.push(`## More (browser_docs {topic})\n${lookups.join('\n')}\n- \`api\`: every supported member and its signature`);
-  const out = parts.join('\n\n');
+  const out = DOCS_MANIFEST.filter((d) => d.mode === 'included' && applies(d, ctx)).map((d) => readDocForContext(d.name, ctx)?.trim()).filter(Boolean).join('\n\n');
   instructionsCache.set(key, out);
   return out;
 }
