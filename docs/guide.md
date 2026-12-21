@@ -33,7 +33,14 @@ await page.locator('article h2').allInnerTexts();
 ```
 
 ```js
-// A list that loads or recycles rows as it scrolls: scroll the element that scrolls, collect by key until nothing new.
+// Many rows (a long list, search results, a feed): check whether the page loaded them from a JSON API.
+// If so, read the data from that API instead of scrolling. page.request carries the page's cookies.
+(await page.requests()).filter(r => ['fetch', 'xhr'].includes(r.resourceType())).map(r => `${r.method()} ${r.url()}`);
+// then e.g. for (let p = 1; p; ) { const j = await (await page.request.get(`/api/items?page=${p}`)).json(); rows.push(...j.items); p = j.next; }
+```
+
+```js
+// No JSON API: scroll the element that scrolls, collect by key until nothing new (lists load or recycle rows).
 const list = page.getByRole('feed');
 const rows = new Map();
 for (let idle = 0; idle < 3;) {

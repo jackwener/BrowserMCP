@@ -67,9 +67,34 @@ function distance(a, b) {
  * Wrap an API object so a missing member says why: a Playwright member this runtime does not implement is
  * `not_supported` (with the supported alternative when there is one); any other name suggests the closest real one.
  */
+/**
+ * A promise from an API method, which names the missing `await` when code uses it as the value:
+ * `page.requests().map(...)` → "page.requests() returns a Promise: write (await page.requests()).map(...)".
+ */
+const PROMISE_MEMBERS = new Set(['then', 'catch', 'finally', 'constructor']);
+function awaitable(promise, call) {
+  return new Proxy(promise, {
+    get(target, key) {
+      if (typeof key !== 'string' || PROMISE_MEMBERS.has(key)) {
+        const value = Reflect.get(target, key, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      }
+      throw apiError('missing_await', `${call}() returns a Promise, so .${key} is not available on it.`, `Await it first: (await ${call}(...)).${key}`);
+    },
+  });
+}
+
 function guard(object, cls, label, alternatives = {}) {
   return new Proxy(object, {
     get(target, key, receiver) {
+      if (typeof key === 'string' && key in target && !key.startsWith('_') && key !== 'constructor') {
+        const value = Reflect.get(target, key, receiver);
+        if (typeof value !== 'function') return value;
+        return function (...args) {
+          const result = Reflect.apply(value, this, args);
+          return Object.prototype.toString.call(result) === '[object Promise]' ? awaitable(result, `${label}.${key}`) : result;
+        };
+      }
       if (typeof key !== 'string' || key in target || key === 'then' || key === 'toJSON' || key === 'constructor' || key.startsWith('_')) return Reflect.get(target, key, receiver);
       const playwright = PLAYWRIGHT_MEMBERS[cls] ?? [];
       const supported = Object.getOwnPropertyNames(Object.getPrototypeOf(target)).filter(n => n !== 'constructor' && !n.startsWith('_'))
@@ -946,19 +971,20 @@ export function createPlaywright({ host, emitImage, toBytes }) {
   const expect = makeExpect(DEFAULT_EXPECT_TIMEOUT);
 
   // ── user / session ───────────────────────────────────────────────────────────────────────────────────────────────
-  const user = {
+  const withAwaitHints = (object, label) => Object.fromEntries(Object.entries(object).map(([key, fn]) => [key, (...args) => awaitable(fn(...args), `${label}.${key}`)]));
+  const user = withAwaitHints({
     /** The user's own open tabs this session may borrow: [{tabId, url, title, active, …}]. */
     tabs: async (options = {}) => call('userTabs', options),
     /** Borrow one: {tabId} from user.tabs(), or {active:true} for the tab in front, or a unique {url} / {title}. It becomes `page`. */
     claim: async (selector) => { const info = await call('claim', selector ?? {}); const page = pageFor(info); current = page; return page; },
     close: async (tabIds) => call('closeUserTabs', { tabIds }),
-  };
+  }, 'user');
   const idOf = (page, api) => {
     if (page && typeof page === 'object' && typeof page._id === 'string') return page._id;
     if (typeof page === 'string') return page;
     throw apiError('invalid_args', `${api}: pass a Page.`);
   };
-  const session = {
+  const session = withAwaitHints({
     /** End the task: pages you opened close, borrowed tabs go back to the user, kept pages stay. */
     finish: async (options = {}) => call('finish', { keep: (options.keep ?? []).map(k => ({ page: idOf(k.page ?? k, 'session.finish keep'), as: k.as ?? 'deliverable' })) }),
     /** Keep a page open for the user ('deliverable') or for your next turn ('handoff') when the session finishes. */
@@ -968,7 +994,7 @@ export function createPlaywright({ host, emitImage, toBytes }) {
     /** Tell the user this page needs them: 'auth_required' (login wall, captcha), 'blocked', or 'error_page'. */
     reportIssue: async (page, code, options = {}) => call('reportIssue', { page: idOf(page, 'session.reportIssue'), code, note: options.note }),
     name: async (name) => call('nameSession', { name }),
-  };
+  }, 'session');
 
   return {
     /** Bind the per-call globals: `page` is the session's current page at the start of every call. */

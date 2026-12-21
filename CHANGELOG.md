@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- feat: a promise from the API used as its value names the missing `await`: `page.requests().map(...)` fails with `missing_await` and the hint `(await page.requests(...)).map`, for every async method of page, frame, locator, context, `user` and `session` (was a bare "is not a function"). In the eval models wrote `page.requests().map` without `await` in most runs that read traffic
+- docs: many rows (long lists, feeds, search results) → check `page.requests()` first and page through the page's JSON API with `page.request` instead of scrolling; in the instructions and with an example in the guide. On a 600-row infinite list the eval went from 0/4 to 7/8 correct; scrolling stopped early and reported a partial list as complete
 - feat: `browser_docs {topic:"status"}` counts every client's sessions: `busySessions` (a call of a browser tool running, or JavaScript running or draining) next to `sessions` (every connection, idle or not), and `claimedTabs` (tabs some session holds; a count, never which or whose), so a client can tell idle MCP clients from one at work (Kaze GitHub #182/#185)
 - feat: `browser_docs` calls are not work: they never make a session busy. `usesBrowser(tool)` / `DOCS_ONLY_TOOLS` say so for hosts that show when an agent controls the browser
 - feat: user tabs carry an optional `pinned`; `browser_tabs` marks them `[pinned]`

@@ -87,3 +87,19 @@ describe('the guard', () => {
     expect(() => pw.expect(page.getByText('x')).toBeVisibel()).toThrow(expect.objectContaining({ hint: expect.stringContaining('Did you mean toBeVisible()?') }));
   });
 });
+
+describe('missing await', () => {
+  it('names the missing await when a returned promise is used as its value', async () => {
+    const calls: any[] = [];
+    const pw = createPlaywright({ host: async (op: string) => { calls.push(op); return op === 'requests' ? [{ url: 'https://example.com/api', method: 'GET', resourceType: 'Fetch' }] : []; }, emitImage: () => {}, toBytes: (b: string) => b });
+    const page = pw.enter({ current: { id: 'p1', url: 'https://example.com/' }, pages: [{ id: 'p1', url: 'https://example.com/' }] });
+    expect(() => page.requests().map((r: any) => r.url())).toThrow(expect.objectContaining({ code: 'missing_await', hint: 'Await it first: (await page.requests(...)).map' }));
+    expect(() => page.locator('li').allInnerTexts().length).toThrow(expect.objectContaining({ code: 'missing_await' }));
+    expect(() => pw.user.tabs().find(() => true)).toThrow(expect.objectContaining({ code: 'missing_await', message: expect.stringContaining('user.tabs()') }));
+    // awaiting, then/catch/finally and Promise.all keep working
+    expect((await page.requests()).map((r: any) => r.url())).toEqual(['https://example.com/api']);
+    const [list] = await Promise.all([page.requests()]);
+    expect(list).toHaveLength(1);
+    await page.requests().then((l: any[]) => expect(l).toHaveLength(1)).finally(() => {});
+  });
+});
