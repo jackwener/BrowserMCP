@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- feat: `browser_docs {topic:"status"}` counts every client's sessions: `busySessions` (a call of a browser tool running, or JavaScript running or draining) next to `sessions` (every connection, idle or not), and `claimedTabs` (tabs some session holds; a count, never which or whose), so a client can tell idle MCP clients from one at work (Kaze GitHub #182/#185)
+- feat: `browser_docs` calls are not work: they never make a session busy. `usesBrowser(tool)` / `DOCS_ONLY_TOOLS` say so for hosts that show when an agent controls the browser
+- feat: user tabs carry an optional `pinned`; `browser_tabs` marks them `[pinned]`
+
 ## 0.1.2 — 2026-12-18
 
 - feat: the agent guide is an Agent Skill, `browser`, served through the MCP Skills extension (SEP-2640, `io.modelcontextprotocol/skills`): `skill://browser/SKILL.md` with the topics under `references/`. Clients with skill support (Claude Code, Claude, VS Code) list it and load it when the model needs it; the stdio launcher serves it even before Chrome connects. `browser_docs` returns the same files to other clients

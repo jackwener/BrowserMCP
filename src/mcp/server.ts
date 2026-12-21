@@ -45,6 +45,15 @@ export interface McpServerOptions {
   guest?: JsGuestFactory;
 }
 
+/**
+ * Tools that only read BrowserMCP's own docs and state and never touch the browser. A call to one is not work on the
+ * browser: it does not make its session busy in status, and a host showing that an agent controls the browser
+ * (Kaze's dock) should not count it either.
+ */
+export const DOCS_ONLY_TOOLS: ReadonlySet<string> = new Set(['browser_docs']);
+/** Whether a call to this MCP tool uses the browser (every tool but the docs-only ones). */
+export function usesBrowser(tool: string): boolean { return !DOCS_ONLY_TOOLS.has(tool); }
+
 export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerOptions = {}): SessionServer {
   const remote = opts.caller === 'remote';
   if (remote && !opts.guest) throw new Error('A remote session needs a sandboxed guest');
@@ -61,11 +70,12 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
 
   // Every tool result leaves through here, so secret field values are removed here once, whatever code read them.
   // Log notifications (below) pass the same filter.
-  const run = async (fn: () => Promise<ToolResult>): Promise<ToolResult> => {
+  // `tool`: calls of tools that use the browser count as work while they run (busySessions in status); see usesBrowser.
+  const run = async (fn: () => Promise<ToolResult>, tool?: string): Promise<ToolResult> => {
     let result: ToolResult;
-    // Counted while it runs: browser_docs {topic:"status"} tells every client which sessions are at work.
-    state.calls++;
-    try { result = await fn(); } catch (err) { result = fail(err); } finally { state.calls--; }
+    const work = !tool || usesBrowser(tool);
+    if (work) state.calls++;
+    try { result = await fn(); } catch (err) { result = fail(err); } finally { if (work) state.calls--; }
     const secrets = await rt.sessionSecrets(sessionId).catch(() => new Set<string>());
     return secrets.size ? { ...result, content: redactContent(result.content, secrets) } : result;
   };
@@ -221,7 +231,7 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
     inputSchema: { topic: z.string().optional(), member: z.string().optional().describe('with topic "api": one class or member, e.g. Locator or Page.goto') },
     annotations: { readOnlyHint: true },
   }, async ({ topic, member }) => run(async () => {
-    if (topic === 'status') return ok({ ...rt.doctor(sessionId), javascript: state.js?.status() ?? { state: 'idle', generation: 0, pendingCalls: 0 } });
+    if (topic === 'status') return ok({ ...rt.doctor(), javascript: state.js?.status() ?? { state: 'idle', generation: 0, pendingCalls: 0 } });
     // The guide answers to the skill's name too: models that saw the skill ask for it by name.
     const name = topic === 'api' ? 'api-reference' : topic && ['browser', 'guide', 'skill', 'SKILL.md'].includes(topic) ? undefined : topic;
     if (!name) return ok(`${guide(docCtx())}\n\n## Topics (browser_docs {topic})\n${topics(docCtx()).map(d => `- ${d.name === 'api-reference' ? 'api' : d.name}${d.description ? ': ' + d.description : ''}`).join('\n')}\n- status: browser connection, sessions (connected, busy, tabs held) and JavaScript session state`);
@@ -229,7 +239,7 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
     const d = readDocForContext(name, docCtx(), member);
     if (!d) throw new ActionError('unknown_doc', `no topic "${topic}"`, 'Call browser_docs without a topic to see the topics.');
     return ok(d);
-  }));
+  }, 'browser_docs'));
 
   // The skill's files follow the browser's features; tell clients the resources changed so they fetch it again.
   const onFeaturesChanged = (): void => { if (server.isConnected()) server.sendResourceListChanged(); };

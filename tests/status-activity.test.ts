@@ -2,7 +2,7 @@
 // tell idle clients (connected, nothing running, no tab) from one at work.
 import { afterEach, describe, expect, it } from 'vitest';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
-import { createMcpServer } from '../src/mcp/server.js';
+import { createMcpServer, usesBrowser } from '../src/mcp/server.js';
 import { fakeBrowser } from './helpers/fake-browser.js';
 import { textOf } from './helpers/results.js';
 
@@ -35,5 +35,10 @@ describe('status counts every session', () => {
     expect(await status(idle)).toMatchObject({ busySessions: 1 });
     await running;
     expect(await status(watcher)).toMatchObject({ sessions: 3, busySessions: 0 });
+  });
+
+  it('only calls that use the browser are work: browser_docs is not', () => {
+    expect(usesBrowser('browser_docs')).toBe(false);
+    for (const tool of ['browser_run_code', 'browser_snapshot', 'browser_tabs']) expect(usesBrowser(tool)).toBe(true);
   });
 });

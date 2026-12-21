@@ -108,8 +108,8 @@ export interface DoctorReport {
   /** Every session connected now, idle or not. */
   sessions: number;
   /**
-   * Sessions at work now, of every client: a tool call running, or JavaScript still running or draining. The
-   * session asking (`doctor(sessionId)`) is not counted for that call itself.
+   * Sessions at work now, of every client: a call of a tool that uses the browser running (not browser_docs), or
+   * JavaScript still running or draining.
    */
   busySessions: number;
   /** Tabs some session holds now (claimed or opened by it), of every session: a count only, never which or whose. */
@@ -366,14 +366,13 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   }
 
   /**
-   * `sessionId`: the session asking, whose own call (the status request running now) is not counted as work.
    * Sessions that are only connected count in `sessions` alone, so a caller can tell idle clients from busy ones.
+   * The status request itself is a docs call, which is not work (usesBrowser), so it never makes its caller busy.
    */
-  doctor(sessionId?: string): DoctorReport {
+  doctor(): DoctorReport {
     let busySessions = 0;
     for (const s of this.sessions.values()) {
-      const calls = s.calls - (s.id === sessionId ? 1 : 0);
-      if (calls > 0 || (s.js && s.js.status().state !== 'idle')) busySessions++;
+      if (s.calls > 0 || (s.js && s.js.status().state !== 'idle')) busySessions++;
     }
     // Without a backend that knows its holders, the tabs each session has a page object for.
     const claimedTabs = this.browserBackend?.claimedTabs?.() ?? [...this.sessions.values()].reduce((n, s) => n + s.pages.size, 0);
