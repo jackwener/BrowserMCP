@@ -63,7 +63,9 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
   // Log notifications (below) pass the same filter.
   const run = async (fn: () => Promise<ToolResult>): Promise<ToolResult> => {
     let result: ToolResult;
-    try { result = await fn(); } catch (err) { result = fail(err); }
+    // Counted while it runs: browser_docs {topic:"status"} tells every client which sessions are at work.
+    state.calls++;
+    try { result = await fn(); } catch (err) { result = fail(err); } finally { state.calls--; }
     const secrets = await rt.sessionSecrets(sessionId).catch(() => new Set<string>());
     return secrets.size ? { ...result, content: redactContent(result.content, secrets) } : result;
   };
@@ -207,22 +209,22 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
     const mine = open.map((t, i) => `- ${i}:${t.id === state.current ? ' [current]' : ''} ${t.title ?? ''} — ${t.url ?? ''}`);
     let theirs: string[] = [];
     try {
-      const tabs = await host('userTabs', { query, limit: 50 }) as Array<{ tabId: number; title?: string; url?: string; active?: boolean; kind?: string; space?: string }>;
-      theirs = tabs.map(t => `- tabId ${t.tabId}:${t.active ? ' [active]' : ''} ${t.title ?? ''} — ${t.url ?? ''}${t.kind && t.kind !== 'tab' ? ` (${t.kind})` : ''}${t.space ? ` [${t.space}]` : ''}`);
+      const tabs = await host('userTabs', { query, limit: 50 }) as Array<{ tabId: number; title?: string; url?: string; active?: boolean; pinned?: boolean; kind?: string; space?: string }>;
+      theirs = tabs.map(t => `- tabId ${t.tabId}:${t.active ? ' [active]' : ''}${t.pinned ? ' [pinned]' : ''} ${t.title ?? ''} — ${t.url ?? ''}${t.kind && t.kind !== 'tab' ? ` (${t.kind})` : ''}${t.space ? ` [${t.space}]` : ''}`);
     } catch (error) { theirs = [`- (unavailable: ${(error as Error).message})`]; }
     return { content: [text(`### This session's pages\n${mine.join('\n') || '- (none)'}\n\n### The user's open tabs (browser_tabs {action:"select", tabId} borrows one)\n${theirs.join('\n') || '- (none)'}`)] };
   }));
 
   server.registerTool('browser_docs', {
     title: 'Read the docs',
-    description: 'No topic: the guide (what differs from Playwright) and the topic list. topic "api": every supported Playwright member and the BrowserMCP objects. topic "status": browser connection and JavaScript session state.',
+    description: 'No topic: the guide (what differs from Playwright) and the topic list. topic "api": every supported Playwright member and the BrowserMCP objects. topic "status": browser connection, sessions (connected, busy, tabs held: counts over every client) and the JavaScript state of this session.',
     inputSchema: { topic: z.string().optional(), member: z.string().optional().describe('with topic "api": one class or member, e.g. Locator or Page.goto') },
     annotations: { readOnlyHint: true },
   }, async ({ topic, member }) => run(async () => {
-    if (topic === 'status') return ok({ ...rt.doctor(), javascript: state.js?.status() ?? { state: 'idle', generation: 0, pendingCalls: 0 } });
+    if (topic === 'status') return ok({ ...rt.doctor(sessionId), javascript: state.js?.status() ?? { state: 'idle', generation: 0, pendingCalls: 0 } });
     // The guide answers to the skill's name too: models that saw the skill ask for it by name.
     const name = topic === 'api' ? 'api-reference' : topic && ['browser', 'guide', 'skill', 'SKILL.md'].includes(topic) ? undefined : topic;
-    if (!name) return ok(`${guide(docCtx())}\n\n## Topics (browser_docs {topic})\n${topics(docCtx()).map(d => `- ${d.name === 'api-reference' ? 'api' : d.name}${d.description ? ': ' + d.description : ''}`).join('\n')}\n- status: browser connection and JavaScript session state`);
+    if (!name) return ok(`${guide(docCtx())}\n\n## Topics (browser_docs {topic})\n${topics(docCtx()).map(d => `- ${d.name === 'api-reference' ? 'api' : d.name}${d.description ? ': ' + d.description : ''}`).join('\n')}\n- status: browser connection, sessions (connected, busy, tabs held) and JavaScript session state`);
     if (member && name !== 'api-reference') throw new ActionError('invalid_args', 'member is supported only with topic "api".');
     const d = readDocForContext(name, docCtx(), member);
     if (!d) throw new ActionError('unknown_doc', `no topic "${topic}"`, 'Call browser_docs without a topic to see the topics.');

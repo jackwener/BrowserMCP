@@ -65,6 +65,8 @@ export interface SessionState {
    * process, and the backend lets it work only in web pages. Set once, at creation.
    */
   caller: 'local' | 'remote';
+  /** Tool calls of this session running now (the MCP server's run()): what makes it busy in doctor(). */
+  calls: number;
 }
 
 /** A problem a page shows the agent: detected from the main document's HTTP status, or reported by the agent with tab.reportIssue. */
@@ -103,7 +105,15 @@ export interface DoctorReport {
   backend: Backend;
   browser: { connected: boolean; features: BrowserFeature[] };
   extension: { connected: boolean; protocolMatches: boolean | null; protocolWarning: string | null; version: string | null; protocolRevision: number | null; hostProtocolRevision: number; features: BrowserFeature[] };
+  /** Every session connected now, idle or not. */
   sessions: number;
+  /**
+   * Sessions at work now, of every client: a tool call running, or JavaScript still running or draining. The
+   * session asking (`doctor(sessionId)`) is not counted for that call itself.
+   */
+  busySessions: number;
+  /** Tabs some session holds now (claimed or opened by it), of every session: a count only, never which or whose. */
+  claimedTabs: number;
   cursor: boolean;
 }
 
@@ -169,7 +179,7 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
   session(id: string): SessionState {
     let s = this.sessions.get(id);
     if (!s) {
-      s = { id, createdAt: Date.now(), pages: new Map(), tabLocks: new Map(), capabilities: new Set(), observationSeq: 0, observations: new Map(), refFrames: new Map(), webmcpCatalogs: new Map(), lastObserve: new Map(), netLog: new Map(), changes: { seq: 0, entries: [] }, secrets: new Set(), attention: new Map(), actFailures: new Map(), finalized: false, caller: 'local', refAliases: new Map(), mouse: new Map(), secretScans: new Map() };
+      s = { id, createdAt: Date.now(), pages: new Map(), tabLocks: new Map(), capabilities: new Set(), observationSeq: 0, observations: new Map(), refFrames: new Map(), webmcpCatalogs: new Map(), lastObserve: new Map(), netLog: new Map(), changes: { seq: 0, entries: [] }, secrets: new Set(), attention: new Map(), actFailures: new Map(), finalized: false, caller: 'local', calls: 0, refAliases: new Map(), mouse: new Map(), secretScans: new Map() };
       this.sessions.set(id, s);
     }
     return s;
@@ -355,12 +365,25 @@ export class Runtime extends EventEmitter<RuntimeEvents> {
     await this.browserBackend?.dispose();
   }
 
-  doctor(): DoctorReport {
+  /**
+   * `sessionId`: the session asking, whose own call (the status request running now) is not counted as work.
+   * Sessions that are only connected count in `sessions` alone, so a caller can tell idle clients from busy ones.
+   */
+  doctor(sessionId?: string): DoctorReport {
+    let busySessions = 0;
+    for (const s of this.sessions.values()) {
+      const calls = s.calls - (s.id === sessionId ? 1 : 0);
+      if (calls > 0 || (s.js && s.js.status().state !== 'idle')) busySessions++;
+    }
+    // Without a backend that knows its holders, the tabs each session has a page object for.
+    const claimedTabs = this.browserBackend?.claimedTabs?.() ?? [...this.sessions.values()].reduce((n, s) => n + s.pages.size, 0);
     return {
       backend: this.backend(),
       browser: { connected: this.browserAvailable(), features: this.features() },
       extension: { connected: Boolean(this.bridge?.connected), protocolMatches: this.backend() === 'electron' ? null : Boolean(this.bridge?.protocolMatches), protocolWarning: this.bridge?.protocolWarning ?? null, version: this.bridge?.extensionVersion ?? null, protocolRevision: this.bridge?.protocolRevision ?? null, hostProtocolRevision: PROTOCOL_REVISION, features: this.features() },
       sessions: this.sessions.size,
+      busySessions,
+      claimedTabs,
       cursor: this.cursorEnabled,
     };
   }

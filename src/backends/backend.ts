@@ -9,5 +9,7 @@ export interface BrowserBackend {
   createPage(options: PageOptions): Promise<ManagedRuntimePage>;
   subscribe(listener: (event: BrowserEvent) => void): () => void;
   command?(action: Command['action'], params: Partial<Command>): Promise<{ data: unknown }>;
+  /** How many tabs some session holds now (claimed or opened by it), across every session and scope. */
+  claimedTabs?(): number;
   dispose(): Promise<void>;
 }

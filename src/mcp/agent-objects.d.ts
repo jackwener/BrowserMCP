@@ -9,6 +9,8 @@ interface UserTab {
   tabId: number;
   windowId: number;
   active: boolean;
+  /** Pinned in the browser's tab strip (closing one may lose the user's place); absent where the browser does not say. */
+  pinned?: boolean;
   title?: string;
   url?: string;
   /** Not a plain tab: an extension popup/window/panel, or an embedding browser's little window / peek. */

@@ -63,7 +63,9 @@ export const discoveryOptions = z.strictObject({
 export type TabDiscoveryOptions = z.infer<typeof discoveryOptions>;
 export const userTabInfo = z.strictObject({
   tabId: z.number().int().positive(), title: z.string().optional(), url: z.string().optional(),
-  windowId: z.number().int(), active: z.boolean(), groupId: z.number().int().optional(),
+  windowId: z.number().int(), active: z.boolean(),
+  /** Pinned in the browser's tab strip; absent where the browser does not say. */
+  pinned: z.boolean().optional(), groupId: z.number().int().optional(),
   lastAccessed: z.number().finite().optional(),
   lifecycle: z.enum(['dormant', 'loading', 'ready']).optional(),
   availability: z.enum(['ready', 'load_required', 'host_attachment_required']).optional(),
