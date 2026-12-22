@@ -70,6 +70,8 @@ let refScope = '';
 let stableId = new WeakMap<Element, string>();
 let nextStableId = 1;
 const refToEl = new Map<string, WeakRef<Element>>();
+/** What a snapshot showed for each ref (role, accessible name): how to find the element again after a re-render. */
+const refShown = new Map<string, { role: string; name: string }>();
 let annotatedRefs: string[] = [];
 function resetRefsIfEngineChanged(): void {
   const engine = injected();
@@ -77,7 +79,7 @@ function resetRefsIfEngineChanged(): void {
   refEngine = engine;
   // Every isolated frame world and engine generation gets its own namespace, including after navigation.
   refScope = [...crypto.getRandomValues(new Uint8Array(8))].map(n => n.toString(16).padStart(2, '0')).join('');
-  stableId = new WeakMap(); nextStableId = 1; refToEl.clear(); annotatedRefs = [];
+  stableId = new WeakMap(); nextStableId = 1; refToEl.clear(); refShown.clear(); annotatedRefs = [];
 }
 function liveElement(ref: string): Element | undefined {
   resetRefsIfEngineChanged();
@@ -87,8 +89,24 @@ function liveElement(ref: string): Element | undefined {
 function pageError(code: string, message: string, hint: string, data?: Record<string, unknown>): Error {
   return Object.assign(new Error(message), { code, hint, ...(data && { data }) });
 }
+/**
+ * A ref whose element a framework replaced (React/Vue re-render: same role and name, new node) finds it again, as a
+ * role locator would — only when exactly one element in this document has that role and name, so an action never
+ * lands on a different one. Same document only: after a navigation the namespace is new and nothing is re-found.
+ */
+function refind(ref: string): Element | undefined {
+  const shown = refShown.get(ref);
+  if (!shown?.name) return undefined;
+  const i = injected();
+  let found: Element[];
+  try { found = i.querySelectorAll(i.parseSelector(`internal:role=${shown.role}[name=${JSON.stringify(shown.name)}s]`), document); }
+  catch { return undefined; }
+  if (found.length !== 1 || !found[0].isConnected) return undefined;
+  refToEl.set(ref, new WeakRef(found[0]));
+  return found[0];
+}
 function requireRef(ref: string): Element {
-  const el = liveElement(ref);
+  const el = liveElement(ref) ?? refind(ref);
   if (!el) throw pageError('stale_ref', `Element ref ${ref} is stale or belongs to another document/frame.`, 'The element is gone or the page changed since that snapshot. Take a new snapshot and use a ref it shows, or a locator (getByRole, getByText …).');
   return el;
 }
@@ -865,7 +883,15 @@ export function aria(args: AriaArgs = {}): string {
     const empty = !m[4] && !m[1].includes(' "') && isEmptySlot(el);
     const hints = stateHints(el, empty);
     const closing = hints && m[3].endsWith("'") ? m[3].slice(0, -1) + hints + "'" : m[3] + hints;
-    let rline = m[1] + stableRefOf(el) + closing + (m[4] ?? '');
+    const ref = stableRefOf(el);
+    const shown = /^\s*-\s'?([\w-]+)(?: "((?:[^"\\]|\\.)*)")?/.exec(m[1]);
+    if (shown) {
+      let name = '';
+      try { name = shown[2] ? JSON.parse(`"${shown[2]}"`) : ''; } catch { /* not a JSON string: no re-find */ }
+      refShown.delete(ref); refShown.set(ref, { role: shown[1], name });
+      if (refShown.size > 5000) refShown.delete(refShown.keys().next().value!);
+    }
+    let rline = m[1] + ref + closing + (m[4] ?? '');
     // a ref opens that branch even when it is off screen; viewport is not a page of the tree.
     // An empty slot has no box of its own: it is on screen where its record is.
     if (args.viewport && !args.ref && !intersectsViewport(empty && el.parentElement ? el.parentElement : el)) { dropBelow = indent; continue; }
