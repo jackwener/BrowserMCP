@@ -1,4 +1,4 @@
-import { compactErrorData } from '../api/errors.js';
+import { ActionError, compactErrorData } from '../api/errors.js';
 import { PageFunction } from '../shared/api-contract.js';
 /** Persistent REPL with a per-session guest (a worker, or a sandboxed renderer) and a bridge to the existing object model. */
 import { Worker } from 'node:worker_threads';
@@ -7,7 +7,7 @@ import { Browser } from '../api/browser.js';
 
 export interface JsRunResult { value: unknown; writes: string[]; images: Array<{ mimeType: string; base64: string }>; error?: { name: string; message: string; stack?: string; code?: string; hint?: string; data?: Record<string, unknown> } }
 export interface JsImage { mimeType?: string; base64?: string; bytes?: Uint8Array | ArrayBuffer }
-type ActiveRun = { id: number; phase: 'running' | 'draining'; output: JsRunResult; finish: (result: JsRunResult) => void };
+type ActiveRun = { id: number; phase: 'running' | 'draining'; startedAt: number; output: JsRunResult; finish: (result: JsRunResult) => void };
 
 /**
  * Where agent code runs. The guest (js-guest.mjs) speaks the same messages everywhere:
@@ -102,14 +102,35 @@ export class JsSession {
   }
 
   /**
-   * Run `fn` in this session's turn: after the cells queued before it and their dispatched work. Tool calls that
-   * change the session's pages take turns with code instead of failing while it runs (clients call tools in parallel).
+   * Run `fn` in this session's turn: after the cells queued before it and their dispatched work. Tool calls about the
+   * session's pages take turns with code instead of failing while it runs (clients call tools in parallel).
+   * A turn waits at most `waitMs`: clients give each call a fixed time (Kaze 60 s, some 5 s), so a call stuck behind a
+   * long cell would fail at the client. Then a read-only call (`readOnly`) runs anyway, told how long code has been
+   * running; any other fails with `js_busy`.
    */
-  turn<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.tail.then(() => this.settled(DRAIN_WAIT_MS)).then(() => fn());
-    this.tail = next.catch(() => {});
+  async turn<T>(fn: (running?: { seconds: number }) => Promise<T>, opts: { waitMs: number; readOnly?: boolean }): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ready = this.tail.then(() => this.settled(DRAIN_WAIT_MS));
+    const late = new Promise<'late'>(resolve => { timer = setTimeout(() => resolve('late'), opts.waitMs); });
+    if (opts.readOnly) {
+      const r = await Promise.race([ready, late]);
+      clearTimeout(timer);
+      return r === 'late' ? fn({ seconds: this.runningSeconds() }) : fn();
+    }
+    let ran = false;
+    const next = Promise.race([ready, late]).then(r => {
+      clearTimeout(timer);
+      if (r === 'late') throw new ActionError('js_busy', `JavaScript from an earlier browser_run_code call is still running (${this.runningSeconds()} s).`,
+        'Call again after that call returns, or stop it with browser_run_code {reset:true} (this clears its variables).');
+      ran = true;
+      return fn();
+    });
+    // What follows waits for this call only when it ran in turn.
+    this.tail = next.then(() => {}, () => ran ? undefined : ready).catch(() => {});
     return next;
   }
+
+  private runningSeconds(): number { return this.active ? Math.round((Date.now() - this.active.startedAt) / 1000) : 0; }
 
   /** Resolves true once no dispatched call or cleanup is outstanding, false after `ms`. */
   private async settled(ms: number): Promise<boolean> {
@@ -265,7 +286,7 @@ export class JsSession {
       const id = ++this.runs;
       const timer = setTimeout(() => this.stop(this.pendingCalls ? 'command_outcome_unknown' : 'js_timeout', `JavaScript exceeded ${timeoutMs} ms and was stopped.`), timeoutMs);
       const cancel = () => this.stop(this.pendingCalls ? 'command_outcome_unknown' : 'js_cancelled', 'JavaScript execution was cancelled.');
-      this.active = { id, phase: 'running', output: { value: undefined, writes: [], images: [] }, finish: result => {
+      this.active = { id, phase: 'running', startedAt: Date.now(), output: { value: undefined, writes: [], images: [] }, finish: result => {
         clearTimeout(timer);
         signal?.removeEventListener('abort', cancel);
         this.active = undefined;

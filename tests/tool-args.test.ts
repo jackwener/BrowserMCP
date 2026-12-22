@@ -62,3 +62,34 @@ describe('tool arguments as models send them', () => {
     expect(snap.isError).toBeFalsy();
   });
 });
+
+describe('waiting for running code is bounded', () => {
+  it('a read-only call answers after its wait with a note; a page change fails with js_busy and a way out', async () => {
+    const b = await fakeBrowser({ server: { turnWaitMs: { read: 150, write: 150 } } });
+    open.push(b.close);
+    await b.value('await page.goto("https://example.com/")');
+    const slow = b.client.callTool({ name: 'browser_run_code', arguments: { code: 'await new Promise(r => setTimeout(r, 800)); "slow done"' } });
+    await new Promise(r => setTimeout(r, 50));
+    const list = await b.client.callTool({ name: 'browser_tabs', arguments: { action: 'list' } });
+    expect(list.isError).toBeFalsy();
+    expect(textOf(list)).toMatch(/still running/);
+    const select = await b.client.callTool({ name: 'browser_tabs', arguments: { action: 'select', index: 0 } });
+    expect(select.isError).toBe(true);
+    expect(textOf(select)).toMatch(/js_busy[\s\S]*reset/);
+    expect(textOf(await slow)).toContain('slow done');
+    // After it, calls run at once again.
+    expect((await b.client.callTool({ name: 'browser_tabs', arguments: { action: 'select', index: 0 } })).isError).toBeFalsy();
+  });
+});
+
+describe('repeated failures', () => {
+  it('the same error twice in a row says that repeating it will fail again', async () => {
+    const b = await browser();
+    const first = textOf(await b.client.callTool({ name: 'browser_run_code', arguments: { code: 'throw new Error("nope")' } }));
+    expect(first).not.toMatch(/same error/);
+    const second = textOf(await b.client.callTool({ name: 'browser_run_code', arguments: { code: 'throw new Error("nope")' } }));
+    expect(second).toMatch(/same error as the last call/);
+    await b.value('1');
+    expect(textOf(await b.client.callTool({ name: 'browser_run_code', arguments: { code: 'throw new Error("nope")' } }))).not.toMatch(/same error/);
+  });
+});

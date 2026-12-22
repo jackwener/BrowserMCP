@@ -105,7 +105,7 @@ async function handleCommand(cmd: Command): Promise<Result> {
       case 'network-capture-start': { const tabId = await sessions.resolveTab(s, cmd.page); await executor.startNetworkCapture(tabId, cmd.pattern); return pageScoped(cmd.id, tabId, { started: true }); }
       case 'network-capture-read': { const tabId = await sessions.resolveTab(s, cmd.page); return pageScoped(cmd.id, tabId, await executor.readNetworkCapture(tabId)); }
       case 'wait-download': {
-        if (cmd.afterSequence === undefined) return { id: cmd.id, ok: false, error: 'Missing download cursor', errorCode: 'invalid_args', errorHint: 'Pass download.afterSequence from tab_act.' };
+        if (cmd.afterSequence === undefined) return { id: cmd.id, ok: false, error: 'Missing download cursor', errorCode: 'invalid_args', errorHint: 'Pass the download cursor (afterSequence) from the earlier result.' };
         const tabId = await sessions.resolveTab(s, cmd.page);
         return pageScoped(cmd.id, tabId, await executor.waitForDownload(tabId, cmd.afterSequence, cmd.timeoutMs ?? 30_000));
       }
@@ -122,7 +122,7 @@ async function handleCommand(cmd: Command): Promise<Result> {
         const tabId = await sessions.resolveTab(s, cmd.page);
         const op = cmd.dialogOp ?? 'get';
         if (op === 'get') return pageScoped(cmd.id, tabId, { dialog: executor.getDialog(tabId) });
-        if (!executor.getDialog(tabId)) return { id: cmd.id, ok: false, error: 'No native dialog is open on this tab', errorCode: 'no_dialog', errorHint: 'Use dialog get to check; dialogs are tracked only while the debugger is attached.' };
+        if (!executor.getDialog(tabId)) return { id: cmd.id, ok: false, error: 'No native dialog is open on this tab', errorCode: 'no_dialog', errorHint: 'Nothing to answer: no dialog is open (dialogs are tracked only while the debugger is attached).' };
         const dialog = await executor.handleDialog(tabId, op === 'accept', cmd.text);
         return pageScoped(cmd.id, tabId, { handled: op, dialog });
       }

@@ -17,7 +17,7 @@ export class Browser {
   toJSON(): { type: 'Browser'; id: string; backend: string } { return { type: 'Browser', id: this.id, backend: this.type }; }
   private page(): Promise<RuntimePage> { return this.ctx.rt.getBrowserPage(this.ctx.sessionId); }
   private ext(page: RuntimePage): ManagedRuntimePage {
-    if (!this.ctx.rt.isManagedPage(page)) throw new ActionError('unsupported_backend', 'This operation needs a managed browser backend', 'Run doctor; make sure Chrome is running with the browsermcp extension.');
+    if (!this.ctx.rt.isManagedPage(page)) throw new ActionError('unsupported_backend', 'This operation needs a managed browser backend', 'Run `browsermcp doctor`; make sure Chrome is running with the browsermcp extension.');
     return page;
   }
 
@@ -39,7 +39,7 @@ export class Browser {
       const page = await this.page();
       if (url && !/^(https?:\/\/|data:text\/html)/i.test(url)) throw new ActionError('invalid_url', 'Only http(s) (or data:text/html) URLs can be opened', 'Pass an absolute http:// or https:// URL.');
       const id = await page.newTab(url); // the extension creates the tab and waits for its first load
-      if (!id) throw new ActionError('tab_create_failed', 'Could not create a tab', 'Retry; if it persists run doctor to check the browser bridge.');
+      if (!id) throw new ActionError('tab_create_failed', 'Could not create a tab', 'Retry; if it persists, browser_docs {topic:"status"} shows the browser connection.');
       this.ctx.state.finalized = false; // new tabs after a finalize are the session's again
       const tab = new Tab(id, this.ctx, await this.ctx.rt.pageFor(this.ctx.sessionId, id));
       if (url) {
@@ -68,7 +68,7 @@ export class Browser {
         if (Date.now() >= deadline) break;
         await new Promise(resolve => setTimeout(resolve, 100));
       } while (true);
-      throw new ActionError('tab_not_ready', 'The opened tab has not joined this session.', 'Inspect browser.tabs.list(); the popup may have closed or failed to attach.');
+      throw new ActionError('tab_not_ready', 'The opened tab has not joined this session.', 'context.pages() lists the pages that joined; the popup may have closed or failed to attach.');
     },
     selected: async (): Promise<Tab | undefined> => {
       const tabs = (await this.tabs.list()).filter((tab) => tab.state === 'active' && tab.id);

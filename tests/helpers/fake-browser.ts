@@ -7,6 +7,8 @@ import type { RuntimePage } from '../../src/backends/page-types.js';
 import { runCode, valueOf } from './results.js';
 
 export interface FakeBrowserOptions {
+  /** createMcpServer options. */
+  server?: import('../../src/mcp/server.js').McpServerOptions;
   /** observeFrame result for the main frame. */
   snapshot?: () => string;
   /** page.act: return an ActResult or throw. */
@@ -46,7 +48,7 @@ export async function fakeBrowser(opts: FakeBrowserOptions = {}) {
   rt.getBrowserPage = async () => page;
   rt.pageFor = async () => page;
   rt.isManagedPage = (() => true) as unknown as typeof rt.isManagedPage;
-  const session = createMcpServer(rt, 'fake-session');
+  const session = createMcpServer(rt, 'fake-session', opts.server);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'fake', version: '1' }, { capabilities: {} });
   await session.server.connect(serverTransport);

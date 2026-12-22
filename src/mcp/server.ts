@@ -44,6 +44,8 @@ export interface McpServerOptions {
   caller?: 'local' | 'remote';
   /** Where js cells run. Required for remote callers; local sessions default to a Node worker. */
   guest?: JsGuestFactory;
+  /** How long a tool call waits for running code (ms): read-only calls, then others. Defaults below 60 s. */
+  turnWaitMs?: { read: number; write: number };
 }
 
 /**
@@ -54,6 +56,9 @@ export interface McpServerOptions {
 export const DOCS_ONLY_TOOLS: ReadonlySet<string> = new Set(['browser_docs']);
 /** Whether a call to this MCP tool uses the browser (every tool but the docs-only ones). */
 export function usesBrowser(tool: string): boolean { return !DOCS_ONLY_TOOLS.has(tool); }
+
+const READ_WAIT_MS = 10_000;
+const WRITE_WAIT_MS = 30_000;
 
 export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerOptions = {}): SessionServer {
   const remote = opts.caller === 'remote';
@@ -120,9 +125,15 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
   };
   // Clients call tools in parallel (a snapshot or a tab list next to code). Calls about the session's pages take
   // turns with its code, in the order they came, instead of failing while code runs.
-  const inTurn = <T>(fn: () => Promise<T>): Promise<T> => state.js ? state.js.turn(fn) : fn();
+  // A read-only call waits for running code at most READ_WAIT_MS, then answers anyway with a note; a call that changes
+  // pages waits at most WRITE_WAIT_MS (both below the 60 s a client such as Kaze gives a call).
+  const inTurn = <T>(fn: (running?: { seconds: number }) => Promise<T>, readOnly: boolean): Promise<T> =>
+    state.js ? state.js.turn(fn, { waitMs: readOnly ? opts.turnWaitMs?.read ?? READ_WAIT_MS : opts.turnWaitMs?.write ?? WRITE_WAIT_MS, readOnly }) : fn();
+  const stillRunning = (running?: { seconds: number }) => running ? `\n\n(Code from an earlier browser_run_code call is still running, ${running.seconds} s so far: the page may still change.)` : '';
 
   // ── code mode ──
+  let lastFailure: string | undefined;
+  let repeats = 0;
   const jsGlobals: Record<string, unknown> = { __host: host, chrome: browser.chrome };
   const pendingApi = (browser as unknown as { pending?: unknown }).pending;
   if (pendingApi) jsGlobals.pending = pendingApi;
@@ -154,8 +165,13 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
     const sections: string[] = [];
     if (r.error) {
       const e = r.error;
-      sections.push(`### Error\n${e.message}${e.hint ? `\n\nHint: ${e.hint}` : ''}\n(code: ${e.code ?? 'js_error'})${!e.code && e.stack && e.name !== 'SyntaxError' ? `\n${e.stack.split('\n').slice(1, 4).join('\n')}` : ''}`);
-    } else sections.push(`### Result\n${formatValue(r.value)}`);
+      // The same failure again: say so, since models tend to resend a failing call unchanged.
+      const key = `${e.code ?? 'js_error'}\n${e.message}`;
+      repeats = key === lastFailure ? repeats + 1 : 1;
+      lastFailure = key;
+      const again = repeats > 1 ? `\n\nThis is the same error as the last ${repeats - 1 === 1 ? 'call' : `${repeats - 1} calls`}: running it again will fail the same way. Look at the page first (browser_snapshot), then change the approach: another locator (getByRole/getByText/a snapshot ref), a wait for the state you need, or page.evaluate.` : '';
+      sections.push(`### Error\n${e.message}${e.hint ? `\n\nHint: ${e.hint}` : ''}\n(code: ${e.code ?? 'js_error'})${!e.code && e.stack && e.name !== 'SyntaxError' ? `\n${e.stack.split('\n').slice(1, 4).join('\n')}` : ''}${again}`);
+    } else { lastFailure = undefined; repeats = 0; sections.push(`### Result\n${formatValue(r.value)}`); }
     if (r.writes.length) sections.push(`### Console\n${r.writes.join('\n')}`);
     const page = await pageSection();
     if (page) sections.push(page);
@@ -178,13 +194,13 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
       max_chars: z.number().int().min(1000).max(200_000).default(40_000),
     }),
     annotations: { readOnlyHint: true },
-  }, async ({ target, depth, max_chars }) => run(() => inTurn(async () => {
+  }, async ({ target, depth, max_chars }) => run(() => inTurn(async running => {
     if (!state.current) throw new ActionError('no_page', 'There is no current page in this session.', 'Open one with browser_run_code `await page.goto(url)`, or browser_tabs {action:"select"} a tab (the user\'s own tabs are listed by browser_tabs {action:"list"}).');
     const snapshot = target
       ? await host('query', { page: state.current, target: { selector: locatorString(target) }, op: 'ariaSnapshot', depth, timeout: 5000 }) as { value: string }
       : await host('snapshot', { page: state.current, depth }) as { value: string };
-    return { content: [text(clip(`${await pageSection()}\n\n### Snapshot\n\`\`\`yaml\n${snapshot.value}\n\`\`\``, max_chars))] };
-  })));
+    return { content: [text(clip(`${await pageSection()}${stillRunning(running)}\n\n### Snapshot\n\`\`\`yaml\n${snapshot.value}\n\`\`\``, max_chars))] };
+  }, true)));
 
   server.registerTool('browser_tabs', {
     title: 'Pages and tabs',
@@ -198,7 +214,7 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
       keep: z.array(z.object({ index: z.number().int().min(0), as: z.enum(['deliverable', 'handoff']).default('deliverable') })).optional().describe('finish: pages to leave open (deliverable: for the user; handoff: for your next turn)'),
     }),
     annotations: { openWorldHint: true },
-  }, async ({ action, index, tabId, url, query, keep }) => run(() => inTurn(async () => {
+  }, async ({ action, index, tabId, url, query, keep }) => run(() => inTurn(async running => {
     const open = await pages();
     const byIndex = (i: number | undefined) => {
       const id = i === undefined ? state.current : open[i]?.id;
@@ -223,8 +239,8 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
       const tabs = await host('userTabs', { query, limit: 50 }) as Array<{ tabId: number; title?: string; url?: string; active?: boolean; pinned?: boolean; kind?: string; space?: string }>;
       theirs = tabs.map(t => `- tabId ${t.tabId}:${t.active ? ' [active]' : ''}${t.pinned ? ' [pinned]' : ''} ${t.title ?? ''} — ${t.url ?? ''}${t.kind && t.kind !== 'tab' ? ` (${t.kind})` : ''}${t.space ? ` [${t.space}]` : ''}`);
     } catch (error) { theirs = [`- (unavailable: ${(error as Error).message})`]; }
-    return { content: [text(`### This session's pages\n${mine.join('\n') || '- (none)'}\n\n### The user's open tabs (browser_tabs {action:"select", tabId} borrows one)\n${theirs.join('\n') || '- (none)'}`)] };
-  })));
+    return { content: [text(`### This session's pages\n${mine.join('\n') || '- (none)'}${stillRunning(running)}\n\n### The user's open tabs (browser_tabs {action:"select", tabId} borrows one)\n${theirs.join('\n') || '- (none)'}`)] };
+  }, action === 'list')));
 
   server.registerTool('browser_docs', {
     title: 'Read the docs',

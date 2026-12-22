@@ -170,7 +170,7 @@ class ExtensionPage implements ExtensionRuntimePage {
   async userTabs(options: TabDiscoveryOptions = {}): Promise<TabDiscoveryResult> {
     const r = await this.bridge.send('user-tabs', { ...this.sessionOpts(), ...options });
     const parsed = discoveryResult.safeParse(r.data);
-    if (!parsed.success) throw new BrowserCommandError('user-tabs returned an invalid discovery result', 'invalid_response', 'Check host/backend versions with doctor; update the extension and host together.');
+    if (!parsed.success) throw new BrowserCommandError('user-tabs returned an invalid discovery result', 'invalid_response', 'Check host/backend versions with `browsermcp doctor`; update the extension and host together.');
     return parsed.data;
   }
   async claim(tab: { tabId?: number; active?: boolean; title?: string; url?: string; expectedUrl?: string; expectedTitle?: string }): Promise<{ page: string; tabId: number; url?: string; title?: string }> {
@@ -214,9 +214,9 @@ class ExtensionPage implements ExtensionRuntimePage {
     const code = `(() => {
       const page = globalThis.${PAGE_GLOBAL};
       if (typeof page.observeFrame !== 'function') {
-        if (${scoped}) throw new Error('Frame-scoped observation/read needs an updated extension. Basic tab.observe() remains available.');
+        if (${scoped}) throw new Error('Frame-scoped observation/read needs an updated extension. Basic page.ariaSnapshot() remains available.');
         if (${JSON.stringify(fn)} === 'observeFrame') {
-          if (${JSON.stringify((args as { format?: string } | undefined)?.format)} === 'dom') throw new Error('DOM observation needs an updated extension. Use tab.observe() for ARIA meanwhile.');
+          if (${JSON.stringify((args as { format?: string } | undefined)?.format)} === 'dom') throw new Error('DOM observation needs an updated extension. Use page.ariaSnapshot() meanwhile.');
           return {state: page.aria(${JSON.stringify(args ?? {})}), children: [], warnings: ['Extension provides main-frame ARIA only. Update it for child-frame and DOM observations.']};
         }
       }

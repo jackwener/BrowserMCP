@@ -30,8 +30,18 @@ function apiError(code, message, hint, data) {
 }
 
 /** Prefix a host error with the Playwright API that raised it, as Playwright does (`locator.click: …`). */
+/**
+ * Hints in this API's words for errors every backend raises (each backend's own hint may name its internals).
+ * The dialog one matters most: "retry" after a click that opened a confirm submits twice.
+ */
+const HINTS = {
+  dialog_open: 'Answer it: await pending.resolve(id, { choice: "accept" | "dismiss" }) (its id is under "Waiting for a decision"), or register page.on("dialog", d => d.accept()) before the action. If your action opened it, the action already went through: do not repeat it.',
+  stale_ref: 'Take a new browser_snapshot and use its refs, or a locator such as page.getByRole(role, { name }), which finds the element again.',
+};
+
 function rethrow(api, error, locator, selector) {
   if (error && typeof error === 'object') {
+    if (HINTS[error.code]) try { error.hint = HINTS[error.code]; } catch { /* frozen */ }
     let message = String(error.message ?? error);
     // The engine names the compiled selector; the agent wrote a locator — show that.
     if (locator && selector && message.includes(selector)) message = message.split(selector).join(locator);

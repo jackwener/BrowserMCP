@@ -110,7 +110,7 @@ export class ExtensionBridge extends EventEmitter<BridgeEvents> {
         reject(err as Error);
       }
     });
-    if (!result.ok) throw new BrowserCommandError(result.error ?? `${action} failed`, result.errorCode ?? 'browser_command_failed', result.errorHint ?? (result.errorCode === 'unknown_action' && this.protocolWarning ? 'The connected extension does not support this action; check doctor and update the host or extension if needed.' : undefined), result.data);
+    if (!result.ok) throw new BrowserCommandError(result.error ?? `${action} failed`, result.errorCode ?? 'browser_command_failed', result.errorHint ?? (result.errorCode === 'unknown_action' && this.protocolWarning ? 'The connected extension does not support this action; check `browsermcp doctor` and update the host or extension if needed.' : undefined), result.data);
     return { data: result.data, page: result.page };
   }
 }

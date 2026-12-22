@@ -134,7 +134,7 @@ export function getDialog(tabId: number): PendingDialog | null { return dialogs.
 function dialogOpenError(tabId: number, d: PendingDialog, method: string): Error {
   return Object.assign(new Error(`${method} blocked: a native ${d.type} dialog is open ("${d.message.slice(0, 120)}")`), {
     code: 'dialog_open',
-    hint: 'Read it with dialog get; answer it with dialog accept (optionally with prompt text) or dismiss, then retry.',
+    hint: 'Answer it: await pending.resolve(id, { choice: "accept" | "dismiss" }) (its id is under "Waiting for a decision"), or register page.on("dialog", d => d.accept()) before the action. If your action opened it, the action already went through: do not repeat it.',
     dialog: d,
     tabId,
   });

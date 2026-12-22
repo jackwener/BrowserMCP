@@ -11,7 +11,7 @@ export function observationPage(capture: ObserveResult, cursor?: string): Observ
   let offset = parts ? Number(parts[2]) : 0;
   const sections: ObservedContent[] = [capture, ...(capture.frames ?? [])];
   if (parts && (parts.length !== 3 || parts[0] !== capture.snapshotId || !Number.isSafeInteger(section) || section < 0 || section >= sections.length || !Number.isSafeInteger(offset) || offset < 0)) {
-    throw new ActionError('stale_observation', 'Observation cursor is invalid or expired.', 'Call tab.observe() for a fresh snapshot.');
+    throw new ActionError('stale_observation', 'Observation cursor is invalid or expired.', 'Take a new snapshot: browser_snapshot or await page.ariaSnapshot().');
   }
   const { state: _state, dom: _dom, warnings: _warnings, diff: _diff, changed: _changed, frames: _frames, image: _image, ...header } = capture;
   let metadataTruncated = false;
@@ -26,7 +26,7 @@ export function observationPage(capture: ObserveResult, cursor?: string): Observ
   while (section < sections.length) {
     const source = sections[section];
     const length = source.dom ? source.dom.entries.length : (source.state?.length ?? 0);
-    if (offset > length) throw new ActionError('stale_observation', 'Observation cursor offset is invalid.', 'Call tab.observe() for a fresh snapshot.');
+    if (offset > length) throw new ActionError('stale_observation', 'Observation cursor offset is invalid.', 'Take a new snapshot: browser_snapshot or await page.ariaSnapshot().');
     const { state, dom, ...metadata } = section === 0
       ? { state: source.state, dom: source.dom, warnings: source.warnings, diff: source.diff, changed: source.changed }
       : source;
@@ -73,7 +73,7 @@ export function observationPage(capture: ObserveResult, cursor?: string): Observ
         if (end > offset && /[\uD800-\uDBFF]/.test(state[end - 1])) end--;
       }
       if (end === offset || !fits(end)) {
-        if (!progressed) throw new ActionError('observation_metadata_too_large', 'One observation entry or its metadata exceeds the output budget.', 'Observe a narrower ref or read the element with tab.read({target:{ref}}).');
+        if (!progressed) throw new ActionError('observation_metadata_too_large', 'One observation entry or its metadata exceeds the output budget.', 'Snapshot a narrower part (browser_snapshot {target}) or read the element with locator.innerText().');
         out.nextCursor = `${capture.snapshotId}:${section}:${offset}`;
         out.next = { cursor: out.nextCursor };
         return out;

@@ -165,7 +165,7 @@ export class Tab {
     const identity = 'ref' in target ? target.ref : target.within;
     const scope = /^e([a-f0-9]{16})_/.exec(String(identity ?? ''))?.[1];
     const frame = scope && this.ctx.state.refFrames.get(this.id)?.get(scope);
-    if (scope && !frame) throw new ActionError('stale_ref', 'This ref has no observed document in this tab.', 'Observe or find the target again; use its returned ref.');
+    if (scope && !frame) throw new ActionError('stale_ref', 'This ref has no observed document in this tab.', 'Take a new browser_snapshot and use its refs, or a locator such as page.getByRole(role, { name }), which finds the element again.');
     return frame?.length ? { ...target, frame } : target;
   }
 
@@ -296,9 +296,9 @@ export class Tab {
     const mode = opts.mode ?? 'state';
     return this.use(async (page) => {
       if (opts.cursor !== undefined) {
-        if (Object.keys(opts).some(key => key !== 'cursor')) throw new ActionError('invalid_argument', 'Pass cursor alone when continuing an observation.', 'Use tab.observe({cursor}) or start a fresh observation with other options.');
+        if (Object.keys(opts).some(key => key !== 'cursor')) throw new ActionError('invalid_argument', 'Pass cursor alone when continuing an observation.', 'Take a new snapshot: browser_snapshot or await page.ariaSnapshot().');
         const previous = this.ctx.state.observations.get(this.id);
-        if (!previous) throw new ActionError('stale_observation', 'No captured observation remains for this tab.', 'Call tab.observe() for a fresh snapshot.');
+        if (!previous) throw new ActionError('stale_observation', 'No captured observation remains for this tab.', 'Take a new snapshot: browser_snapshot or await page.ariaSnapshot().');
         return observationPage(previous, opts.cursor);
       }
       const out: ObserveResult = { ...await this.info(page) };
@@ -424,9 +424,9 @@ export class Tab {
         this.rememberRefs([result.ref], frameSteps(opts.target.frame));
         return result;
       }
-      if (opts.start !== undefined && !opts.readId) throw new ActionError('invalid_args', 'Continuing a read requires both readId and start.', 'Copy readId and nextStart from the previous tab.read result.');
+      if (opts.start !== undefined && !opts.readId) throw new ActionError('invalid_args', 'Continuing a read requires both readId and start.', 'Copy readId and nextStart from the previous read result.');
       const r = await page.pageCall('readText', opts, undefined, opts.frame) as ReadTextResult;
-      if (r.reason === 'stale') throw new ActionError('stale_read', 'This page no longer has that text capture.', 'Call tab.read without readId to start a new capture.');
+      if (r.reason === 'stale') throw new ActionError('stale_read', 'This page no longer has that text capture.', 'Read again without readId to start a new capture.');
       return { ...r, ...(r.nextStart !== undefined && { next: { ...opts, readId: r.readId, start: r.nextStart } }) };
     });
   }

@@ -19,7 +19,7 @@ export function compactErrorData(data: Record<string, unknown>): Record<string, 
       if (entries.length > 20) truncated = true;
       for (const [key, item] of entries.slice(0, 20)) {
         budget -= key.length;
-        if (key === 'tabs' && Array.isArray(item)) { result.tabCount = item.length; result.tabDiscovery = 'Use tabs_list to inspect tabs.'; continue; }
+        if (key === 'tabs' && Array.isArray(item)) { result.tabCount = item.length; result.tabDiscovery = 'browser_tabs {action:"list"} lists them.'; continue; }
         result[key] = compact(item, depth + 1);
       }
       return result;
