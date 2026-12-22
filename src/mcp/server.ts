@@ -5,6 +5,7 @@ import { getPackageVersion } from '../version.js';
  */
 import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
+import { lenient } from './args.js';
 import type { Runtime, ChangeSummary } from '../runtime/runtime.js';
 import { createAgentApi, type AgentApi } from '../api/agent.js';
 import { ActionError, errorEnvelope } from '../api/errors.js';
@@ -117,7 +118,9 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
     if (pending) parts.push(`### Waiting for a decision\n${yamlish(pending)}\nAnswer with await pending.resolve(id, { choice, ...fields }).`);
     return parts.join('\n\n');
   };
-  const busy = () => { if (state.js && state.js.status().state !== 'idle') throw new ActionError('js_busy', 'JavaScript or dispatched browser work is still running.', 'Wait for browser_run_code to finish.'); };
+  // Clients call tools in parallel (a snapshot or a tab list next to code). Calls about the session's pages take
+  // turns with its code, in the order they came, instead of failing while code runs.
+  const inTurn = <T>(fn: () => Promise<T>): Promise<T> => state.js ? state.js.turn(fn) : fn();
 
   // ── code mode ──
   const jsGlobals: Record<string, unknown> = { __host: host, chrome: browser.chrome };
@@ -131,12 +134,12 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
   server.registerTool('browser_run_code', {
     title: 'Run browser code',
     description: `Run JavaScript against the user's real, logged-in browser. \`page\` is a Playwright Page (this session's current tab; \`await page.goto(url)\` opens one when there is none) — use Playwright's API as you know it: page.getByRole(...).click(), locator.fill(), page.evaluate(fn, arg), page.ariaSnapshot(), page.waitForURL(...). Also bound: \`context\` (BrowserContext), \`expect\` (@playwright/test assertions), \`user\` (the user's own open tabs: user.tabs(), user.claim({active:true}) borrows one as \`page\`), \`session\` (session.finish(), session.keep(page))${pendingApi ? ', `pending` (dialogs, file choosers and prompts the browser waits on)' : ''}, \`chrome\` (chrome.* extension APIs). A persistent REPL: top-level await, variables persist across calls, the result is the last expression or what a top-level \`return\` returns (a cell with \`return\` runs as a function, so its variables stay local), console.log prints. Also accepts \`async (page) => { … }\`. Unsupported Playwright members fail with not_supported. Refs from a snapshot ([ref=e12]) work as page.getByRef('e12') or page.locator('aria-ref=e12').${sandbox}`,
-    inputSchema: {
+    inputSchema: lenient({
       code: z.string().describe('JavaScript to run, e.g. `await page.getByRole("button", { name: "Save" }).click()`'),
       timeout_ms: z.number().int().min(1).max(1_800_000).default(300_000),
       max_chars: z.number().int().min(1000).max(200_000).default(30_000).describe('result text budget; keep large data in a variable and return a slice'),
       reset: z.boolean().default(false).describe('clear all variables (and stop running code) before this call; tabs stay open'),
-    },
+    }),
     annotations: { openWorldHint: true, destructiveHint: true },
   }, async ({ code, timeout_ms, max_chars, reset }, extra) => run(async () => {
     if (reset) state.js?.reset();
@@ -169,35 +172,33 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
   server.registerTool('browser_snapshot', {
     title: 'Snapshot the page',
     description: 'Accessibility snapshot of the current page (Playwright AI format, child frames inline). Each element you can act on carries a ref: [ref=e12]. Use it in browser_run_code as page.getByRef("e12") (or page.locator("aria-ref=e12")). Refs stay valid while the element exists; after the page changes, take a new snapshot. Same as `await page.ariaSnapshot()`.',
-    inputSchema: {
+    inputSchema: lenient({
       target: z.string().optional().describe('scope to one element: a ref (e12), a CSS selector or a Playwright locator string such as getByRole(\'main\')'),
       depth: z.number().int().min(1).optional().describe('limit the tree depth'),
       max_chars: z.number().int().min(1000).max(200_000).default(40_000),
-    },
+    }),
     annotations: { readOnlyHint: true },
-  }, async ({ target, depth, max_chars }) => run(async () => {
-    busy();
+  }, async ({ target, depth, max_chars }) => run(() => inTurn(async () => {
     if (!state.current) throw new ActionError('no_page', 'There is no current page in this session.', 'Open one with browser_run_code `await page.goto(url)`, or browser_tabs {action:"select"} a tab (the user\'s own tabs are listed by browser_tabs {action:"list"}).');
     const snapshot = target
       ? await host('query', { page: state.current, target: { selector: locatorString(target) }, op: 'ariaSnapshot', depth, timeout: 5000 }) as { value: string }
       : await host('snapshot', { page: state.current, depth }) as { value: string };
     return { content: [text(clip(`${await pageSection()}\n\n### Snapshot\n\`\`\`yaml\n${snapshot.value}\n\`\`\``, max_chars))] };
-  }));
+  })));
 
   server.registerTool('browser_tabs', {
     title: 'Pages and tabs',
     description: 'This session\'s pages and the user\'s own open tabs. list: both. new: open a page (url optional); it becomes current. select: make page `index` current, or borrow the user\'s tab `tabId` (it then belongs to this session until released). close: close page `index` (default: current). release: give page `index` back to the user, left open. finish: end the task — pages you opened close and borrowed tabs return to the user, except those in keep ([{index, as:"deliverable"|"handoff"}]).',
-    inputSchema: {
+    inputSchema: lenient({
       action: z.enum(['list', 'new', 'select', 'close', 'release', 'finish']),
       index: z.number().int().min(0).optional().describe('a page index from list'),
       tabId: z.number().int().positive().optional().describe('a user tab id from list (select borrows it)'),
       url: z.string().optional().describe('new: the URL to open'),
       query: z.string().optional().describe('list: only tabs whose URL or title contains this'),
       keep: z.array(z.object({ index: z.number().int().min(0), as: z.enum(['deliverable', 'handoff']).default('deliverable') })).optional().describe('finish: pages to leave open (deliverable: for the user; handoff: for your next turn)'),
-    },
+    }),
     annotations: { openWorldHint: true },
-  }, async ({ action, index, tabId, url, query, keep }) => run(async () => {
-    busy();
+  }, async ({ action, index, tabId, url, query, keep }) => run(() => inTurn(async () => {
     const open = await pages();
     const byIndex = (i: number | undefined) => {
       const id = i === undefined ? state.current : open[i]?.id;
@@ -223,12 +224,12 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
       theirs = tabs.map(t => `- tabId ${t.tabId}:${t.active ? ' [active]' : ''}${t.pinned ? ' [pinned]' : ''} ${t.title ?? ''} — ${t.url ?? ''}${t.kind && t.kind !== 'tab' ? ` (${t.kind})` : ''}${t.space ? ` [${t.space}]` : ''}`);
     } catch (error) { theirs = [`- (unavailable: ${(error as Error).message})`]; }
     return { content: [text(`### This session's pages\n${mine.join('\n') || '- (none)'}\n\n### The user's open tabs (browser_tabs {action:"select", tabId} borrows one)\n${theirs.join('\n') || '- (none)'}`)] };
-  }));
+  })));
 
   server.registerTool('browser_docs', {
     title: 'Read the docs',
     description: 'No topic: the guide (what differs from Playwright) and the topic list. topic "api": every supported Playwright member and the BrowserMCP objects. topic "status": browser connection, sessions (connected, busy, tabs held: counts over every client) and the JavaScript state of this session.',
-    inputSchema: { topic: z.string().optional(), member: z.string().optional().describe('with topic "api": one class or member, e.g. Locator or Page.goto') },
+    inputSchema: lenient({ topic: z.string().optional(), member: z.string().optional().describe('with topic "api": one class or member, e.g. Locator or Page.goto') }),
     annotations: { readOnlyHint: true },
   }, async ({ topic, member }) => run(async () => {
     if (topic === 'status') return ok({ ...rt.doctor(), javascript: state.js?.status() ?? { state: 'idle', generation: 0, pendingCalls: 0 } });

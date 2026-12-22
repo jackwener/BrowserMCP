@@ -48,6 +48,9 @@ export const workerGuest: JsGuestFactory = ({ globals }) => {
   };
 };
 
+/** How long a call waits for work dispatched by an earlier, stopped cell to complete. */
+const DRAIN_WAIT_MS = 15_000;
+
 export class JsSession {
   private worker?: JsGuest;
   private active?: ActiveRun;
@@ -87,11 +90,39 @@ export class JsSession {
     const next = this.tail.then(() => {
       if (opts.signal?.aborted) return this.failure('js_cancelled', 'This call was cancelled before execution.');
       if (this.disposed || generation !== this.generation) return this.failure('js_reset', 'The session changed before this queued call could start.', 'Inspect the session and resubmit only the code you still need.');
-      if (this.pendingCalls || this.cleanup) return this.failure('js_busy', 'An earlier browser/API operation is still completing.', 'Call doctor to inspect javascript.pendingCalls before submitting more code.');
-      return this.withPrelude().then(prelude => this.execute(code, opts.timeoutMs ?? 300_000, opts.signal, prelude));
+      // Work an earlier cell dispatched (it was stopped or timed out) may still be completing: wait for it, briefly.
+      return this.settled(DRAIN_WAIT_MS).then(done => {
+        if (!done) return this.failure('js_busy', 'An earlier browser operation is still completing.', 'browser_docs {topic:"status"} shows javascript.pendingCalls; run again when it is 0.');
+        if (opts.signal?.aborted) return this.failure('js_cancelled', 'This call was cancelled before execution.');
+        return this.withPrelude().then(prelude => this.execute(code, opts.timeoutMs ?? 300_000, opts.signal, prelude));
+      });
     });
     this.tail = next.catch(() => {});
     return next;
+  }
+
+  /**
+   * Run `fn` in this session's turn: after the cells queued before it and their dispatched work. Tool calls that
+   * change the session's pages take turns with code instead of failing while it runs (clients call tools in parallel).
+   */
+  turn<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(() => this.settled(DRAIN_WAIT_MS)).then(() => fn());
+    this.tail = next.catch(() => {});
+    return next;
+  }
+
+  /** Resolves true once no dispatched call or cleanup is outstanding, false after `ms`. */
+  private async settled(ms: number): Promise<boolean> {
+    const deadline = Date.now() + ms;
+    while (this.pendingCalls || this.cleanup) {
+      const left = deadline - Date.now();
+      if (left <= 0) return false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const wake = new Promise<void>(resolve => { timer = setTimeout(resolve, Math.min(left, 250)); if (this.pendingCalls) this.drainWaiters.add(resolve); });
+      await Promise.race([wake, this.cleanup?.catch(() => {})].filter(Boolean));
+      clearTimeout(timer);
+    }
+    return true;
   }
 
   private async withPrelude(): Promise<unknown> {
