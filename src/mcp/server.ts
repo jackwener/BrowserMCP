@@ -126,7 +126,7 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
   // Clients call tools in parallel (a snapshot or a tab list next to code). Calls about the session's pages take
   // turns with its code, in the order they came, instead of failing while code runs.
   // A read-only call waits for running code at most READ_WAIT_MS, then answers anyway with a note; a call that changes
-  // pages waits at most WRITE_WAIT_MS (both below the 60 s a client such as Kaze gives a call).
+  // pages waits at most WRITE_WAIT_MS (both below the 60 s MCP clients give a call by default).
   const inTurn = <T>(fn: (running?: { seconds: number }) => Promise<T>, readOnly: boolean): Promise<T> =>
     state.js ? state.js.turn(fn, { waitMs: readOnly ? opts.turnWaitMs?.read ?? READ_WAIT_MS : opts.turnWaitMs?.write ?? WRITE_WAIT_MS, readOnly }) : fn();
   const stillRunning = (running?: { seconds: number }) => running ? `\n\n(Code from an earlier browser_run_code call is still running, ${running.seconds} s so far: the page may still change.)` : '';

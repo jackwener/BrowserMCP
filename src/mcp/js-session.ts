@@ -104,7 +104,7 @@ export class JsSession {
   /**
    * Run `fn` in this session's turn: after the cells queued before it and their dispatched work. Tool calls about the
    * session's pages take turns with code instead of failing while it runs (clients call tools in parallel).
-   * A turn waits at most `waitMs`: clients give each call a fixed time (Kaze 60 s, some 5 s), so a call stuck behind a
+   * A turn waits at most `waitMs`: clients give each call a fixed time (the MCP SDK default is 60 s, some clients 5 s), so a call stuck behind a
    * long cell would fail at the client. Then a read-only call (`readOnly`) runs anyway, told how long code has been
    * running; any other fails with `js_busy`.
    */
