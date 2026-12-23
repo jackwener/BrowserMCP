@@ -85,7 +85,8 @@ export class JsSession {
     await this.cleanup;
   }
 
-  run(code: string, opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<JsRunResult> {
+  /** `onStart` and `onEnd` run inside the cell's turn: what a call reports about the session is read there, before the next call changes it. */
+  run(code: string, opts: { timeoutMs?: number; signal?: AbortSignal; onStart?: () => void; onEnd?: () => Promise<void> } = {}): Promise<JsRunResult> {
     const generation = this.generation;
     const next = this.tail.then(() => {
       if (opts.signal?.aborted) return this.failure('js_cancelled', 'This call was cancelled before execution.');
@@ -94,9 +95,10 @@ export class JsSession {
       return this.settled(DRAIN_WAIT_MS).then(done => {
         if (!done) return this.failure('js_busy', 'An earlier browser operation is still completing.', 'browser_docs {topic:"status"} shows javascript.pendingCalls; run again when it is 0.');
         if (opts.signal?.aborted) return this.failure('js_cancelled', 'This call was cancelled before execution.');
+        opts.onStart?.();
         return this.withPrelude().then(prelude => this.execute(code, opts.timeoutMs ?? 300_000, opts.signal, prelude));
       });
-    });
+    }).then(async result => { await opts.onEnd?.(); return result; });
     this.tail = next.catch(() => {});
     return next;
   }
@@ -112,21 +114,19 @@ export class JsSession {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const ready = this.tail.then(() => this.settled(DRAIN_WAIT_MS));
     const late = new Promise<'late'>(resolve => { timer = setTimeout(() => resolve('late'), opts.waitMs); });
-    if (opts.readOnly) {
-      const r = await Promise.race([ready, late]);
-      clearTimeout(timer);
-      return r === 'late' ? fn({ seconds: this.runningSeconds() }) : fn();
-    }
     let ran = false;
     const next = Promise.race([ready, late]).then(r => {
       clearTimeout(timer);
+      if (r === 'late' && opts.readOnly) return fn({ seconds: this.runningSeconds() });
       if (r === 'late') throw new ActionError('js_busy', `JavaScript from an earlier browser_run_code call is still running (${this.runningSeconds()} s).`,
         'Call again after that call returns, or stop it with browser_run_code {reset:true} (this clears its variables).');
       ran = true;
       return fn();
     });
-    // What follows waits for this call only when it ran in turn.
-    this.tail = next.then(() => {}, () => ran ? undefined : ready).catch(() => {});
+    // What follows waits for this call when it ran in turn (reads too: a later call must not change the page under them),
+    // else for the code it did not wait out.
+    const done = next.then(() => {}, () => {});
+    this.tail = Promise.race([ready, late]).then((): Promise<unknown> => ran ? done : ready).catch(() => {});
     return next;
   }
 

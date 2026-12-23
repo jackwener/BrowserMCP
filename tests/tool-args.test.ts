@@ -63,6 +63,23 @@ describe('tool arguments as models send them', () => {
   });
 });
 
+describe('parallel calls each report their own page', () => {
+  const page = (r: unknown) => /### Page\n- URL: (\S+)/.exec(textOf(r as never))?.[1];
+  const call = (b: Awaited<ReturnType<typeof browser>>, name: string, args: Record<string, unknown>) => b.client.callTool({ name, arguments: args });
+
+  it('from the first call of a session, before any code ran', async () => {
+    const b = await browser();
+    const [one, two] = await Promise.all([call(b, 'browser_tabs', { action: 'new', url: 'https://example.com/' }), call(b, 'browser_tabs', { action: 'new', url: 'https://example.org/' })]);
+    expect([page(one), page(two)]).toEqual(['https://example.com/', 'https://example.org/']);
+    // Later calls do not change the page under a read or under what running code reports.
+    const [first, snap, second, ran, last] = await Promise.all([
+      call(b, 'browser_tabs', { action: 'new', url: 'https://example.com/' }), call(b, 'browser_snapshot', {}),
+      call(b, 'browser_tabs', { action: 'new', url: 'https://example.org/' }), call(b, 'browser_run_code', { code: 'page.url()' }),
+      call(b, 'browser_tabs', { action: 'new', url: 'https://example.com/' })]);
+    expect([first, snap, second, ran, last].map(page)).toEqual(['https://example.com/', 'https://example.com/', 'https://example.org/', 'https://example.org/', 'https://example.com/']);
+  });
+});
+
 describe('waiting for running code is bounded', () => {
   it('a read-only call answers after its wait with a note; a page change fails with js_busy and a way out', async () => {
     const b = await fakeBrowser({ server: { turnWaitMs: { read: 150, write: 150 } } });

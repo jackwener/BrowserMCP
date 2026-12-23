@@ -124,11 +124,11 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
     return parts.join('\n\n');
   };
   // Clients call tools in parallel (a snapshot or a tab list next to code). Calls about the session's pages take
-  // turns with its code, in the order they came, instead of failing while code runs.
+  // turns with its code and with each other, in the order they came, instead of failing while code runs.
   // A read-only call waits for running code at most READ_WAIT_MS, then answers anyway with a note; a call that changes
   // pages waits at most WRITE_WAIT_MS (both below the 60 s MCP clients give a call by default).
   const inTurn = <T>(fn: (running?: { seconds: number }) => Promise<T>, readOnly: boolean): Promise<T> =>
-    state.js ? state.js.turn(fn, { waitMs: readOnly ? opts.turnWaitMs?.read ?? READ_WAIT_MS : opts.turnWaitMs?.write ?? WRITE_WAIT_MS, readOnly }) : fn();
+    jsSession().turn(fn, { waitMs: readOnly ? opts.turnWaitMs?.read ?? READ_WAIT_MS : opts.turnWaitMs?.write ?? WRITE_WAIT_MS, readOnly });
   const stillRunning = (running?: { seconds: number }) => running ? `\n\n(Code from an earlier browser_run_code call is still running, ${running.seconds} s so far: the page may still change.)` : '';
 
   // ── code mode ──
@@ -156,9 +156,10 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
     if (reset) state.js?.reset();
     if (!code.trim()) return { content: [text(reset ? 'JavaScript session reset.' : 'No code.')] };
     const js = jsSession();
-    const changesFrom = state.changes.seq;
+    let changesFrom = state.changes.seq;
+    let page = '';
     const body = /^\s*async\s*(\(\s*page\s*\)|page)\s*=>/.test(code) || /^\s*async\s+function\s*\w*\s*\(\s*page\s*\)/.test(code) ? `await (${code.trim().replace(/;\s*$/, '')})(page)` : code;
-    const r = await js.run(body, { timeoutMs: timeout_ms, signal: requestSignal(extra) });
+    const r = await js.run(body, { timeoutMs: timeout_ms, signal: requestSignal(extra), onStart: () => { changesFrom = state.changes.seq; }, onEnd: async () => { page = await pageSection(); } });
     const changes = rt.changesSince(sessionId, changesFrom);
     const friction = rt.frictionSince(sessionId, changesFrom);
     const pendingNow = (rt as unknown as { pendingFor?: (id: string) => unknown }).pendingFor?.(sessionId);
@@ -173,7 +174,6 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
       sections.push(`### Error\n${e.message}${e.hint ? `\n\nHint: ${e.hint}` : ''}\n(code: ${e.code ?? 'js_error'})${!e.code && e.stack && e.name !== 'SyntaxError' ? `\n${e.stack.split('\n').slice(1, 4).join('\n')}` : ''}${again}`);
     } else { lastFailure = undefined; repeats = 0; sections.push(`### Result\n${formatValue(r.value)}`); }
     if (r.writes.length) sections.push(`### Console\n${r.writes.join('\n')}`);
-    const page = await pageSection();
     if (page) sections.push(page);
     const tail = changesSection(changes, pendingNow);
     if (tail) sections.push(tail);
