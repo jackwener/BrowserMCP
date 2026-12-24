@@ -66,11 +66,37 @@ export const userTabInfo = z.strictObject({
   windowId: z.number().int(), active: z.boolean(),
   /** Pinned in the browser's tab strip; absent where the browser does not say. */
   pinned: z.boolean().optional(), groupId: z.number().int().optional(),
+  /** `agent`: a session opened it, ended, and could not close it. Everything else, tabs handed back included, is `user`. */
+  origin: z.enum(['agent', 'user']).optional(),
   lastAccessed: z.number().finite().optional(),
   lifecycle: z.enum(['dormant', 'loading', 'ready']).optional(),
   availability: z.enum(['ready', 'load_required', 'host_attachment_required']).optional(),
 });
 export type UserTabInfo = z.infer<typeof userTabInfo>;
+/** What must still hold when the tab is closed; compared exactly. */
+export const closeExpectation = z.strictObject({
+  url: z.string().optional(), active: z.boolean().optional(), pinned: z.boolean().optional(), origin: z.enum(['agent', 'user']).optional(),
+});
+export type CloseExpectation = z.infer<typeof closeExpectation>;
+export interface CloseTabRequest { tabId: number; expect?: CloseExpectation }
+export interface CloseTabFailure { tabId: number; reason: string; code?: 'tab_unavailable' | 'expectation_failed' | 'close_failed'; /** The conditions that did not hold. */ mismatch?: Array<keyof CloseExpectation> }
+const tabId = z.number().int().positive();
+export const closeTabsInput = z.array(z.union([tabId.transform((id): CloseTabRequest => ({ tabId: id })), z.strictObject({ tabId, expect: closeExpectation.optional() })])).min(1)
+  .transform((items, ctx): CloseTabRequest[] => {
+    const byId = new Map<number, CloseTabRequest>();
+    for (const item of items) {
+      const earlier = byId.get(item.tabId);
+      if (!earlier) byId.set(item.tabId, item);
+      else if (earlier.expect || item.expect) ctx.addIssue({ code: 'custom', message: `tabId ${item.tabId} is listed more than once` });
+    }
+    return [...byId.values()];
+  });
+/** The failure to report when the tab no longer meets the conditions; undefined when it does. Run it right before closing. */
+export function closeMismatch(tabId: number, expect: CloseExpectation | undefined, now: CloseExpectation): CloseTabFailure | undefined {
+  const mismatch = (Object.keys(expect ?? {}) as Array<keyof CloseExpectation>).filter(key => expect![key] !== undefined && expect![key] !== now[key]);
+  if (!mismatch.length) return undefined;
+  return { tabId, code: 'expectation_failed', mismatch, reason: `Not closed: ${mismatch.map(key => `${key} is ${JSON.stringify(now[key]) ?? 'unknown'}, expected ${JSON.stringify(expect![key])}`).join('; ')}` };
+}
 export const discoveryResult = z.strictObject({
   scope: z.literal('unclaimed'), query: z.string(), matching: z.literal('case-insensitive-substring'),
   totalVisible: z.number().int().nonnegative(), totalInScope: z.number().int().nonnegative(),

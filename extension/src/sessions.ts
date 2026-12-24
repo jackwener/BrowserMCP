@@ -1,4 +1,4 @@
-import { discoverTabs, type TabDiscoveryOptions, type TabInventoryEntry } from '../../src/shared/api-contract';
+import { closeMismatch, discoverTabs, type TabDiscoveryOptions, type TabInventoryEntry } from '../../src/shared/api-contract';
 /**
  * Sessions & tab leases — tabs are the user's property.
  * A session ⇄ one named Chrome tab group. Agent-created tabs (and popups they spawn) join the
@@ -6,7 +6,7 @@ import { discoverTabs, type TabDiscoveryOptions, type TabInventoryEntry } from '
  * url/title match; extra matchers are fail-closed guards) and never moved by claim.
  * finalize() decides what the user keeps.
  */
-import type { BrowserEvent, CloseUserTabsResult } from '../../src/protocol.js';
+import type { BrowserEvent, CloseTabFailure, CloseTabRequest, CloseUserTabsResult } from '../../src/protocol.js';
 import * as executor from './cdp';
 import * as identity from './identity';
 
@@ -41,12 +41,15 @@ function isHttp(url?: string): boolean { return Boolean(url && (url.startsWith('
 const STORE_KEY = 'browsermcp_sessions_v1';
 type StoredSession = Omit<Session, 'leases' | 'idleTimer'> & { leases: Lease[] };
 const RELEASED_KEY = 'browsermcp_released_v2';
+const LEFTOVER_KEY = 'browsermcp_leftover_v1';
 
 export class SessionManager {
   readonly sessions = new Map<string, Session>();
   private readonly childObservers = new Map<number, Set<(child: Promise<ChildTab | null>) => void>>();
   /** Tabs finalize handed back to the user (released). Commands to them are refused until a claim; a stale Tab handle cannot re-adopt one. */
   private readonly released = new Set<number>();
+  /** Agent tabs whose session ended without being able to close them: nobody's lease, reported as origin `agent` until claimed or closed. */
+  private readonly leftover = new Set<number>();
   private cursorSeq = 0;
   private restored: Promise<void> | null = null;
 
@@ -54,15 +57,16 @@ export class SessionManager {
   private persistQueue: Promise<void> = Promise.resolve();
   private persist(): Promise<void> {
     const data: StoredSession[] = [...this.sessions.values()].map(({ leases, idleTimer: _t, ...rest }) => ({ ...rest, leases: [...leases.values()].map((lease) => ({ ...lease })) }));
-    const snapshot = { [STORE_KEY]: data, [RELEASED_KEY]: [...this.released] };
+    const snapshot = { [STORE_KEY]: data, [RELEASED_KEY]: [...this.released], [LEFTOVER_KEY]: [...this.leftover] };
     this.persistQueue = this.persistQueue.then(() => chrome.storage.session.set(snapshot)).catch(() => {});
     return this.persistQueue;
   }
   private restore(): Promise<void> {
     if (!this.restored) this.restored = (async () => {
       try {
-        const all = await chrome.storage.session.get([STORE_KEY, RELEASED_KEY]);
+        const all = await chrome.storage.session.get([STORE_KEY, RELEASED_KEY, LEFTOVER_KEY]);
         for (const tabId of (all?.[RELEASED_KEY] ?? []) as number[]) this.released.add(tabId);
+        for (const tabId of (all?.[LEFTOVER_KEY] ?? []) as number[]) this.leftover.add(tabId);
         const stored = all?.[STORE_KEY] as StoredSession[] | undefined;
         for (const st of stored ?? []) {
           if (this.sessions.has(st.key)) continue;
@@ -287,12 +291,18 @@ export class SessionManager {
     const tabs = await chrome.tabs.query({ windowType: 'normal' });
     return tabs.filter(t => t.id !== undefined).map(t => ({
       supported: isHttp(t.url), owned: Boolean(this.ownerOf(t.id!)),
-      tab: { tabId: t.id!, title: t.title, url: t.url, windowId: t.windowId, active: Boolean(t.active), groupId: t.groupId > 0 ? t.groupId : undefined, lastAccessed: t.lastAccessed },
+      tab: { tabId: t.id!, title: t.title, url: t.url, windowId: t.windowId, active: Boolean(t.active), pinned: Boolean(t.pinned), origin: this.originOf(t.id!), groupId: t.groupId > 0 ? t.groupId : undefined, lastAccessed: t.lastAccessed },
     }));
   }
 
-  async listUserTabs(options: TabDiscoveryOptions = {}) {
-    return discoverTabs(await this.userTabInventory(), options);
+  /** Whose tab this is now: an agent's while a session holds one it opened, or left one behind; otherwise the user's. */
+  private originOf(tabId: number): Origin { return this.ownerOf(tabId)?.leases.get(tabId)?.origin ?? (this.leftover.has(tabId) ? 'agent' : 'user'); }
+
+  /** `details` adds origin and pinned, which hosts before 0.1.3 would reject. */
+  async listUserTabs(options: TabDiscoveryOptions = {}, details = false) {
+    const inventory = await this.userTabInventory();
+    if (!details) for (const { tab } of inventory) { delete tab.origin; delete tab.pinned; }
+    return discoverTabs(inventory, options);
   }
 
   /** Find by fuzzy url/title, then verify optional exact identity before adopting the chosen tab. */
@@ -325,6 +335,7 @@ export class SessionManager {
     const prior = owner?.leases.get(tabId);
     if (owner && owner !== s) throw new SessionError('already_claimed', `Tab ${tabId} belongs to session ${owner.key}`);
     s.windowId = s.windowId ?? tab.windowId;
+    this.leftover.delete(tabId); // borrowed on purpose: from now on it goes back to the user, never closed as a leftover
     this.released.delete(tabId); // a claim is the one way a released tab comes back
     // Reclaiming an existing lease preserves ownership and native mute state.
     const origin = prior?.origin ?? 'user';
@@ -336,19 +347,29 @@ export class SessionManager {
     return { tabId: tabId, page, tab };
   }
 
-  /** Close explicit user-tab ids without acquiring them into a browser session. */
-  async closeUserTabs(tabIds: number[]): Promise<CloseUserTabsResult> {
-    const unique = [...new Set(tabIds)];
-    const eligible = new Set((await chrome.tabs.query({ windowType: 'normal' }))
-      .filter((tab) => tab.id !== undefined && !this.ownerOf(tab.id))
-      .map((tab) => tab.id!));
-    const outcomes = await Promise.all(unique.map(async (tabId) => {
-      if (!eligible.has(tabId) || this.ownerOf(tabId)) return { tabId, reason: 'Tab is gone or controlled by a session' };
-      try { await chrome.tabs.remove(tabId); return { tabId, closed: true as const }; }
-      catch (error) { return { tabId, reason: String(error) }; }
+  /**
+   * Close explicit user tabs without acquiring them into a browser session. Conditions are checked on the tab as Chrome
+   * reports it immediately before its removal; Chrome has no conditional remove, so that one round trip remains.
+   */
+  async closeUserTabs(tabs: CloseTabRequest[]): Promise<CloseUserTabsResult> {
+    const unavailable = (tabId: number): CloseTabFailure => ({ tabId, code: 'tab_unavailable', reason: 'Tab is gone or controlled by a session' });
+    const eligible = new Set((await chrome.tabs.query({ windowType: 'normal' })).map((tab) => tab.id));
+    const outcomes = await Promise.all(tabs.map(async ({ tabId, expect }): Promise<CloseTabFailure | null> => {
+      if (!eligible.has(tabId) || this.ownerOf(tabId)) return unavailable(tabId);
+      try {
+        if (expect) {
+          const now = await chrome.tabs.get(tabId).catch(() => null);
+          if (!now || this.ownerOf(tabId)) return unavailable(tabId);
+          // A navigation under way already counts: the page the caller checked is on its way out.
+          const mismatch = closeMismatch(tabId, expect, { url: now.pendingUrl || now.url, active: Boolean(now.active), pinned: Boolean(now.pinned), origin: this.originOf(tabId) });
+          if (mismatch) return mismatch;
+        }
+        await chrome.tabs.remove(tabId);
+        return null;
+      } catch (error) { return { tabId, code: 'close_failed', reason: String(error) }; }
     }));
-    const closed = outcomes.filter((outcome): outcome is { tabId: number; closed: true } => 'closed' in outcome).map(({ tabId }) => tabId);
-    const failed = outcomes.filter((outcome): outcome is { tabId: number; reason: string } => 'reason' in outcome);
+    const closed = tabs.filter((_, i) => outcomes[i] === null).map(({ tabId }) => tabId);
+    const failed = outcomes.filter((outcome): outcome is CloseTabFailure => outcome !== null);
     return { complete: failed.length === 0, closed, failed };
   }
 
@@ -453,12 +474,18 @@ export class SessionManager {
         if (op === 'close') closed.push(page); else released.push(page);
       } catch (error) {
         failed.push({ page, reason: error instanceof Error ? error.message : String(error) });
+        // The session is ending, so nobody is left to retry: let go of the tab, or it stays claimed and out of everyone's reach.
+        if (closing) {
+          s.leases.delete(lease.tabId);
+          if (op === 'close') this.leftover.add(lease.tabId); else this.released.add(lease.tabId);
+          this.emit({ kind: 'tab_released', session: s.key, page, tabId: lease.tabId, origin: lease.origin });
+        }
       }
     }
     s.preferredTabId = null;
     if (s.leases.size === 0) { s.groupId = null; if (s.idleTimer) clearTimeout(s.idleTimer); this.sessions.delete(s.key); }
     await this.persist();
-    if (s.leases.size === 0 && failed.length === 0) this.emit({ kind: 'session_released', session: s.key, reason: 'finalize' });
+    if (s.leases.size === 0) this.emit({ kind: 'session_released', session: s.key, reason: 'finalize' });
     return { closed, released, retained, failed };
   }
 
@@ -472,7 +499,8 @@ export class SessionManager {
 
   private onTabRemoved(tabId: number): void {
     this.cursorState.delete(tabId);
-    if (this.released.delete(tabId)) void this.persist();
+    const known = [this.released.delete(tabId), this.leftover.delete(tabId)];
+    if (known.some(Boolean)) void this.persist();
     for (const s of this.sessions.values()) {
       if (!s.leases.delete(tabId)) continue;
       if (s.preferredTabId === tabId) s.preferredTabId = null;

@@ -38,6 +38,25 @@ describe('tab discovery contract', () => {
     expect(() => discoverTabs(inventory, {offset:-1})).toThrow();
   });
 
+  it('validates user.close conditions and never lets an older backend drop them', async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const page = await createExtensionPage({send: async (_action: string, params: Record<string, unknown>) => { sent.push(params); return {data: {complete:true, closed:[], failed:[]}}; }} as unknown as PageTransport, {session:'test'});
+    const rt = new Runtime();
+    rt.getBrowserPage = async () => page;
+    rt.isManagedPage = (() => true) as unknown as typeof rt.isManagedPage;
+    const ctx: SessionContext = { sessionId: 'test', rt, state: rt.session('test') };
+    const session = new JsSession({ __host: createPwHost(new Browser('test', 'extension', ctx), ctx) }); sessions.push(session);
+    for (const code of ['await user.close([])', 'await user.close(3)', 'await user.close([0])', 'await user.close([{tabId:3,expect:{activ:false}}])', 'await user.close([{tabId:3,url:"x"}])', 'await user.close([3,{tabId:3,expect:{active:false}}])']) expect((await session.run(code)).error?.code, code).toBe('invalid_args');
+    expect(sent).toHaveLength(0);
+    expect((await session.run('await user.close([3, 4, 3])')).error).toBeUndefined();
+    expect(sent.pop()).toMatchObject({ tabIds: [3, 4] });
+    expect((await session.run('await user.close([3, {tabId:4, expect:{active:false}}])')).error).toBeUndefined();
+    const conditional = sent.pop()!;
+    expect(conditional.closeTabs).toEqual([{ tabId: 3 }, { tabId: 4, expect: { active: false } }]);
+    expect(conditional.tabIds).toBeUndefined();
+    await rt.shutdown();
+  });
+
   it('validates user.tabs options before backend calls, rejects invalid responses and recovers in the same session', async () => {
     let calls = 0, bad = false;
     const page = await createExtensionPage({send: async () => {calls++; return {data: bad ? [] : discoverTabs([entry(3)])};}} as unknown as PageTransport, {session:'test'});

@@ -11,6 +11,7 @@
  *   ext → host:  { type: 'hello', ... } | { type: 'result', result: Result } | { type: 'event', event: BrowserEvent }
  */
 
+import type { CloseTabFailure, CloseTabRequest } from './shared/api-contract.js';
 export type Action =
   // page control
   | 'chrome-call' | 'chrome-describe' | 'stream-watch' | 'stream-read' | 'stream-close' | 'streams-reset' | 'extension-logs'
@@ -82,6 +83,13 @@ export interface Command {
   claim?: { tabId?: number; active?: boolean; title?: string; url?: string; expectedUrl?: string; expectedTitle?: string };
   /** close-user-tabs: numeric Chrome ids, without adopting the tabs into the session. */
   tabIds?: number[];
+  /**
+   * close-user-tabs with conditions, sent instead of tabIds: a backend that does not know it refuses the command
+   * (no tabIds) rather than closing without checking.
+   */
+  closeTabs?: CloseTabRequest[];
+  /** user-tabs: include `origin` and `pinned`; asked for because hosts before 0.1.3 reject fields they do not know. */
+  tabDetails?: boolean;
   /** mark / finalize */
   mark?: 'deliverable' | 'handoff' | null;
   closing?: boolean;
@@ -197,8 +205,9 @@ export interface DownloadWaitResult {
 export interface CloseUserTabsResult {
   complete: boolean;
   closed: number[];
-  failed: Array<{ tabId: number; reason: string }>;
+  failed: CloseTabFailure[];
 }
+export type { CloseTabRequest, CloseTabFailure } from './shared/api-contract.js';
 
 export interface Result {
   id: string;

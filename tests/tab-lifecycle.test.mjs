@@ -76,3 +76,51 @@ it('discovers tabs with explicit scope and consistent literal URL filtering', as
   expect((await manager.listUserTabs()).items).toEqual(result.items);
   expect(await manager.listUserTabs({query:'missing'})).toMatchObject({matched:0,totalInScope:1,items:[]});
 });
+
+describe('leftover agent tabs and conditional close', () => {
+  const setup = async () => {
+    const tabs = chromeMock();
+    const open = new Map([1, 2, 3].map(id => [id, { id, url: `https://example.com/${id}`, title: `T${id}`, windowId: 1, active: false, pinned: false, groupId: -1 }]));
+    tabs.get.mockImplementation(async id => { const tab = open.get(id); if (!tab) throw new Error(`No tab with id: ${id}`); return { ...tab }; });
+    tabs.query.mockImplementation(async () => [...open.values()].map(tab => ({ ...tab })));
+    tabs.remove.mockImplementation(async id => { open.delete(id); });
+    const manager = new SessionManager(() => {}); await manager.ready();
+    return { tabs, open, manager };
+  };
+  const origins = async manager => Object.fromEntries((await manager.listUserTabs({}, true)).items.map(tab => [tab.tabId, tab.origin]));
+
+  it('tells a tab an ended session could not close from one it handed back', async () => {
+    const { tabs, manager } = await setup();
+    const session = manager.get('test');
+    await manager.adoptCreatedTab(session, { id: 2, windowId: 1 });
+    await manager.adoptCreatedTab(session, { id: 3, windowId: 1 });
+    await manager.endTab(session, 3, 'release');
+    tabs.remove.mockRejectedValue(new Error('Tabs cannot be edited right now'));
+    expect((await manager.finalize(session, [])).failed).toHaveLength(1);
+    expect(await origins(manager)).toEqual({ 1: 'user', 3: 'user' }); // the live session still holds 2 and may retry
+    expect((await manager.finalize(session, [], true)).failed).toHaveLength(1);
+    expect(manager.sessions.has('test')).toBe(false);
+    expect(await origins(manager)).toEqual({ 1: 'user', 2: 'agent', 3: 'user' });
+    const next = manager.get('next');
+    await manager.claimUserTab(next, { tabId: 2 });
+    await manager.finalize(next, []);
+    expect(await origins(manager)).toEqual({ 1: 'user', 2: 'user', 3: 'user' });
+  });
+
+  it('checks conditions on the live tab and closes only the ones that still match', async () => {
+    const { tabs, open, manager } = await setup();
+    open.get(2).pinned = true; open.get(3).pendingUrl = 'https://example.com/next';
+    const expectOf = id => ({ url: `https://example.com/${id}`, active: false, pinned: false, origin: 'user' });
+    const result = await manager.closeUserTabs([1, 2, 3, 9].map(tabId => ({ tabId, expect: expectOf(tabId) })));
+    expect(result).toMatchObject({ complete: false, closed: [1], failed: [
+      { tabId: 2, code: 'expectation_failed', mismatch: ['pinned'] }, { tabId: 3, code: 'expectation_failed', mismatch: ['url'] }, { tabId: 9, code: 'tab_unavailable' }] });
+    expect(tabs.remove.mock.calls).toEqual([[1]]);
+    expect(await manager.closeUserTabs([{ tabId: 2 }])).toEqual({ complete: true, closed: [2], failed: [] });
+  });
+
+  it('sends origin and pinned only to hosts that ask', async () => {
+    const { manager } = await setup();
+    const [plain] = (await manager.listUserTabs()).items;
+    expect(plain).not.toHaveProperty('origin'); expect(plain).not.toHaveProperty('pinned');
+  });
+});

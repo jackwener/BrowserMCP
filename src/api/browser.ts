@@ -7,6 +7,7 @@ import type { RuntimePage } from '../backends/page-types.js';
 import { browserCommand, watch } from './streams.js';
 import type { StreamOptions, StreamReadOptions, StreamBatch } from '../protocol.js';
 import type { CloseUserTabsResult } from '../protocol.js';
+import { closeTabsInput, type CloseTabRequest } from '../shared/api-contract.js';
 import type { ManagedRuntimePage } from '../backends/managed-page.js';
 import { ActionError } from './errors.js';
 import { Tab } from './tab.js';
@@ -114,10 +115,10 @@ export class Browser {
       this.ctx.state.finalized = false;
       return new Tab(r.page, this.ctx, await this.ctx.rt.pageFor(this.ctx.sessionId, r.page), r.tabId);
     },
-    /** Close user tabs by Chrome id without claiming or loading their pages. */
-    closeTabs: async (tabIds: number[]): Promise<CloseUserTabsResult> => {
-      if (!Array.isArray(tabIds) || tabIds.length === 0 || tabIds.some((id) => !Number.isSafeInteger(id) || id <= 0)) throw new ActionError('invalid_args', 'closeTabs needs a non-empty array of positive tabIds');
-      return this.ext(await this.page()).closeUserTabs(tabIds);
+    /** Close user tabs by Chrome id without claiming or loading their pages; `expect` is checked right before each close. */
+    closeTabs: async (tabs: Array<number | CloseTabRequest>): Promise<CloseUserTabsResult> => {
+      const requests = parseInput('user.close', closeTabsInput, tabs);
+      return this.ext(await this.page()).closeUserTabs(requests);
     },
   };
 

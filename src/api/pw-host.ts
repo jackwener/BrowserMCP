@@ -477,7 +477,7 @@ export function createPwHost(browser: Browser, ctx: SessionContext): PwHost {
       setCurrent(t.id);
       return { ...await info(t), frames: await frameList(t) };
     },
-    async closeUserTabs(p) { return browser.user.closeTabs(p.tabIds); },
+    async closeUserTabs(p) { return browser.user.closeTabs(p.tabs); },
     async finish(p) {
       const r = await browser.tabs.finalize({ keep: (p.keep ?? []).map((k: { page: string; as: 'deliverable' | 'handoff' }) => ({ tab: k.page, status: k.as })) });
       if (!r.retained.length) setCurrent(null);

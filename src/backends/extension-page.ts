@@ -4,7 +4,7 @@ import type { PageTransport } from './page-transport.js';
 import { BrowserCommandError } from '../host/bridge.js';
 import { wrapForEval, waitForDomStableJs, networkRequestsJs } from './browser-helpers.js';
 import type { RuntimePage } from './page-types.js';
-import type { Command, ActSpec, ActResult, DialogInfo, StreamReadOptions, StreamBatch, CloseUserTabsResult, DownloadWaitResult, FrameStep } from '../protocol.js';
+import type { Command, ActSpec, ActResult, DialogInfo, StreamReadOptions, StreamBatch, CloseTabRequest, CloseUserTabsResult, DownloadWaitResult, FrameStep } from '../protocol.js';
 import { pageCallJs, unwrapPageResult, ActError, PAGE_GLOBAL, frameSteps } from '../shared/engine.js';
 import { targetToSelector, fallbackSelector } from '../shared/engine.js';
 import type { Expectation, CheckResult } from '../shared/page-contract.js';
@@ -168,7 +168,7 @@ class ExtensionPage implements ExtensionRuntimePage {
   // ── browsermcp extras ──
   async nameSession(name: string): Promise<void> { await this.bridge.send('session-name', { ...this.sessionOpts(), name }); }
   async userTabs(options: TabDiscoveryOptions = {}): Promise<TabDiscoveryResult> {
-    const r = await this.bridge.send('user-tabs', { ...this.sessionOpts(), ...options });
+    const r = await this.bridge.send('user-tabs', { ...this.sessionOpts(), ...options, tabDetails: true });
     const parsed = discoveryResult.safeParse(r.data);
     if (!parsed.success) throw new BrowserCommandError('user-tabs returned an invalid discovery result', 'invalid_response', 'Check host/backend versions with `browsermcp doctor`; update the extension and host together.');
     return parsed.data;
@@ -180,8 +180,9 @@ class ExtensionPage implements ExtensionRuntimePage {
     if (!this.bound) this._page = r.page;
     return { page: r.page, tabId: d.tabId!, url: d.url, title: d.title };
   }
-  async closeUserTabs(tabIds: number[]): Promise<CloseUserTabsResult> {
-    const r = await this.bridge.send('close-user-tabs', { ...this.sessionOpts(), tabIds });
+  async closeUserTabs(tabs: CloseTabRequest[]): Promise<CloseUserTabsResult> {
+    const conditional = tabs.some(tab => tab.expect && Object.values(tab.expect).some(value => value !== undefined));
+    const r = await this.bridge.send('close-user-tabs', { ...this.sessionOpts(), ...(conditional ? { closeTabs: tabs } : { tabIds: tabs.map(tab => tab.tabId) }) });
     const result = r.data as CloseUserTabsResult | undefined;
     if (!result || typeof result.complete !== 'boolean' || !Array.isArray(result.closed) || !Array.isArray(result.failed)
       || result.closed.some((id) => !Number.isSafeInteger(id))

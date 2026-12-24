@@ -11,6 +11,8 @@ interface UserTab {
   active: boolean;
   /** Pinned in the browser's tab strip (closing one may lose the user's place); absent where the browser does not say. */
   pinned?: boolean;
+  /** 'agent': an agent session opened it, ended, and could not close it (a leftover). 'user': all others, also tabs an agent opened and handed over. Tabs a session still holds are not listed. Absent where the browser does not say. */
+  origin?: 'agent' | 'user';
   title?: string;
   url?: string;
   /** Not a plain tab: an extension popup/window/panel, or an embedding browser's little window / peek. */
@@ -28,8 +30,11 @@ interface User {
   tabs(options?: { query?: string; kind?: UserTab['kind']; limit?: number }): Promise<UserTab[]>;
   /** Borrow one: by tabId, the tab in front ({active: true}), or a unique url/title. It becomes `page`. */
   claim(tab: { tabId?: number; active?: true; url?: string; title?: string }): Promise<Page>;
-  /** Close user tabs by id without borrowing them. */
-  close(tabIds: number[]): Promise<{ complete: boolean; closed: number[]; failed: Array<{ tabId: number; reason: string }> }>;
+  /**
+   * Close user tabs by id without borrowing them. With `expect`, a tab closes only if every condition still holds right
+   * before it closes (url compares exactly); otherwise it stays open and is in `failed`, and the others still close.
+   */
+  close(tabs: Array<number | { tabId: number; expect?: { url?: string; active?: boolean; pinned?: boolean; origin?: 'agent' | 'user' } }>): Promise<{ complete: boolean; closed: number[]; failed: Array<{ tabId: number; reason: string; code?: 'tab_unavailable' | 'expectation_failed' | 'close_failed'; mismatch?: Array<'url' | 'active' | 'pinned' | 'origin'> }> }>;
 }
 
 /** This agent session. */

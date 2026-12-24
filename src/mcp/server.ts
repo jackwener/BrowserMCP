@@ -236,8 +236,8 @@ export function createMcpServer(rt: Runtime, sessionId: string, opts: McpServerO
     const mine = open.map((t, i) => `- ${i}:${t.id === state.current ? ' [current]' : ''} ${t.title ?? ''} — ${t.url ?? ''}`);
     let theirs: string[] = [];
     try {
-      const tabs = await host('userTabs', { query, limit: 50 }) as Array<{ tabId: number; title?: string; url?: string; active?: boolean; pinned?: boolean; kind?: string; space?: string }>;
-      theirs = tabs.map(t => `- tabId ${t.tabId}:${t.active ? ' [active]' : ''}${t.pinned ? ' [pinned]' : ''} ${t.title ?? ''} — ${t.url ?? ''}${t.kind && t.kind !== 'tab' ? ` (${t.kind})` : ''}${t.space ? ` [${t.space}]` : ''}`);
+      const tabs = await host('userTabs', { query, limit: 50 }) as Array<{ tabId: number; title?: string; url?: string; active?: boolean; pinned?: boolean; origin?: string; kind?: string; space?: string }>;
+      theirs = tabs.map(t => `- tabId ${t.tabId}:${t.active ? ' [active]' : ''}${t.pinned ? ' [pinned]' : ''}${t.origin === 'agent' ? ' [left by an agent]' : ''} ${t.title ?? ''} — ${t.url ?? ''}${t.kind && t.kind !== 'tab' ? ` (${t.kind})` : ''}${t.space ? ` [${t.space}]` : ''}`);
     } catch (error) { theirs = [`- (unavailable: ${(error as Error).message})`]; }
     return { content: [text(`### This session's pages\n${mine.join('\n') || '- (none)'}${stillRunning(running)}\n\n### The user's open tabs (browser_tabs {action:"select", tabId} borrows one)\n${theirs.join('\n') || '- (none)'}`)] };
   }, action === 'list')));
