@@ -118,9 +118,19 @@ describe('leftover agent tabs and conditional close', () => {
     expect(await manager.closeUserTabs([{ tabId: 2 }])).toEqual({ complete: true, closed: [2], failed: [] });
   });
 
+  it('counts the other half of a split view as visible, in the list and at closing time', async () => {
+    const { tabs, open, manager } = await setup();
+    Object.assign(open.get(1), { active: true, splitViewId: 7 }); open.get(2).splitViewId = 7; open.get(3).splitViewId = -1;
+    const items = (await manager.listUserTabs({}, true)).items;
+    expect(Object.fromEntries(items.map(tab => [tab.tabId, tab.visible]))).toEqual({ 1: true, 2: true, 3: false });
+    const result = await manager.closeUserTabs([1, 2, 3].map(tabId => ({ tabId, expect: { visible: false } })));
+    expect(result).toMatchObject({ closed: [3], failed: [{ tabId: 1, mismatch: ['visible'] }, { tabId: 2, mismatch: ['visible'] }] });
+    expect(tabs.remove.mock.calls).toEqual([[3]]);
+  });
+
   it('sends origin and pinned only to hosts that ask', async () => {
     const { manager } = await setup();
     const [plain] = (await manager.listUserTabs()).items;
-    expect(plain).not.toHaveProperty('origin'); expect(plain).not.toHaveProperty('pinned');
+    expect(plain).not.toHaveProperty('origin'); expect(plain).not.toHaveProperty('pinned'); expect(plain).not.toHaveProperty('visible');
   });
 });

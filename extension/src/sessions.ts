@@ -38,6 +38,13 @@ export class SessionError extends Error { constructor(readonly code: string, mes
 
 function isHttp(url?: string): boolean { return Boolean(url && (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:text/html'))); }
 
+/** Whether a tab is on screen in its window: the active one, or in the same split view as the active one (-1: no split). */
+function shownIn(tabs: chrome.tabs.Tab[]): (tab: chrome.tabs.Tab) => boolean {
+  const split = (tab: chrome.tabs.Tab) => tab.splitViewId !== undefined && tab.splitViewId !== -1 ? tab.splitViewId : undefined;
+  const front = new Set(tabs.filter(tab => tab.active).map(split).filter(id => id !== undefined));
+  return tab => Boolean(tab.active) || front.has(split(tab)!);
+}
+
 const STORE_KEY = 'browsermcp_sessions_v1';
 type StoredSession = Omit<Session, 'leases' | 'idleTimer'> & { leases: Lease[] };
 const RELEASED_KEY = 'browsermcp_released_v2';
@@ -289,19 +296,20 @@ export class SessionManager {
 
   async userTabInventory(): Promise<TabInventoryEntry[]> {
     const tabs = await chrome.tabs.query({ windowType: 'normal' });
+    const shown = shownIn(tabs);
     return tabs.filter(t => t.id !== undefined).map(t => ({
       supported: isHttp(t.url), owned: Boolean(this.ownerOf(t.id!)),
-      tab: { tabId: t.id!, title: t.title, url: t.url, windowId: t.windowId, active: Boolean(t.active), pinned: Boolean(t.pinned), origin: this.originOf(t.id!), groupId: t.groupId > 0 ? t.groupId : undefined, lastAccessed: t.lastAccessed },
+      tab: { tabId: t.id!, title: t.title, url: t.url, windowId: t.windowId, active: Boolean(t.active), visible: shown(t), pinned: Boolean(t.pinned), origin: this.originOf(t.id!), groupId: t.groupId > 0 ? t.groupId : undefined, lastAccessed: t.lastAccessed },
     }));
   }
 
   /** Whose tab this is now: an agent's while a session holds one it opened, or left one behind; otherwise the user's. */
   private originOf(tabId: number): Origin { return this.ownerOf(tabId)?.leases.get(tabId)?.origin ?? (this.leftover.has(tabId) ? 'agent' : 'user'); }
 
-  /** `details` adds origin and pinned, which hosts before 0.1.3 would reject. */
+  /** `details` adds origin, pinned and visible, which hosts before 0.1.3 would reject. */
   async listUserTabs(options: TabDiscoveryOptions = {}, details = false) {
     const inventory = await this.userTabInventory();
-    if (!details) for (const { tab } of inventory) { delete tab.origin; delete tab.pinned; }
+    if (!details) for (const { tab } of inventory) { delete tab.origin; delete tab.pinned; delete tab.visible; }
     return discoverTabs(inventory, options);
   }
 
@@ -358,10 +366,11 @@ export class SessionManager {
       if (!eligible.has(tabId) || this.ownerOf(tabId)) return unavailable(tabId);
       try {
         if (expect) {
+          const front = expect.visible === undefined ? [] : await chrome.tabs.query({ active: true });
           const now = await chrome.tabs.get(tabId).catch(() => null);
           if (!now || this.ownerOf(tabId)) return unavailable(tabId);
           // A navigation under way already counts: the page the caller checked is on its way out.
-          const mismatch = closeMismatch(tabId, expect, { url: now.pendingUrl || now.url, active: Boolean(now.active), pinned: Boolean(now.pinned), origin: this.originOf(tabId) });
+          const mismatch = closeMismatch(tabId, expect, { url: now.pendingUrl || now.url, active: Boolean(now.active), visible: shownIn(front)(now), pinned: Boolean(now.pinned), origin: this.originOf(tabId) });
           if (mismatch) return mismatch;
         }
         await chrome.tabs.remove(tabId);

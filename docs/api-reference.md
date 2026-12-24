@@ -35,6 +35,8 @@ interface UserTab {
   tabId: number;
   windowId: number;
   active: boolean;
+  /** The user can see it now: in front in any window, or the other half of a split view. Check this, not `active`, before closing. Absent where the browser does not say. */
+  visible?: boolean;
   /** Pinned in the browser's tab strip (closing one may lose the user's place); absent where the browser does not say. */
   pinned?: boolean;
   /** 'agent': an agent session opened it, ended, and could not close it (a leftover). 'user': all others, also tabs an agent opened and handed over. Tabs a session still holds are not listed. Absent where the browser does not say. */
@@ -60,7 +62,7 @@ interface User {
    * Close user tabs by id without borrowing them. With `expect`, a tab closes only if every condition still holds right
    * before it closes (url compares exactly); otherwise it stays open and is in `failed`, and the others still close.
    */
-  close(tabs: Array<number | { tabId: number; expect?: { url?: string; active?: boolean; pinned?: boolean; origin?: 'agent' | 'user' } }>): Promise<{ complete: boolean; closed: number[]; failed: Array<{ tabId: number; reason: string; code?: 'tab_unavailable' | 'expectation_failed' | 'close_failed'; mismatch?: Array<'url' | 'active' | 'pinned' | 'origin'> }> }>;
+  close(tabs: Array<number | { tabId: number; expect?: { url?: string; active?: boolean; visible?: boolean; pinned?: boolean; origin?: 'agent' | 'user' } }>): Promise<{ complete: boolean; closed: number[]; failed: Array<{ tabId: number; reason: string; code?: 'tab_unavailable' | 'expectation_failed' | 'close_failed'; mismatch?: Array<'url' | 'active' | 'visible' | 'pinned' | 'origin'> }> }>;
 }
 
 /** This agent session. */

@@ -88,7 +88,7 @@ export interface Command {
    * (no tabIds) rather than closing without checking.
    */
   closeTabs?: CloseTabRequest[];
-  /** user-tabs: include `origin` and `pinned`; asked for because hosts before 0.1.3 reject fields they do not know. */
+  /** user-tabs: include `origin`, `pinned` and `visible`; asked for because hosts before 0.1.3 reject fields they do not know. */
   tabDetails?: boolean;
   /** mark / finalize */
   mark?: 'deliverable' | 'handoff' | null;

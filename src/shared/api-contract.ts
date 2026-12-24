@@ -65,7 +65,9 @@ export const userTabInfo = z.strictObject({
   tabId: z.number().int().positive(), title: z.string().optional(), url: z.string().optional(),
   windowId: z.number().int(), active: z.boolean(),
   /** Pinned in the browser's tab strip; absent where the browser does not say. */
-  pinned: z.boolean().optional(), groupId: z.number().int().optional(),
+  pinned: z.boolean().optional(),
+  /** On screen in some window: the active tab of any window, or the other half of its split view. `active` implies it. */
+  visible: z.boolean().optional(), groupId: z.number().int().optional(),
   /** `agent`: a session opened it, ended, and could not close it. Everything else, tabs handed back included, is `user`. */
   origin: z.enum(['agent', 'user']).optional(),
   lastAccessed: z.number().finite().optional(),
@@ -75,7 +77,7 @@ export const userTabInfo = z.strictObject({
 export type UserTabInfo = z.infer<typeof userTabInfo>;
 /** What must still hold when the tab is closed; compared exactly. */
 export const closeExpectation = z.strictObject({
-  url: z.string().optional(), active: z.boolean().optional(), pinned: z.boolean().optional(), origin: z.enum(['agent', 'user']).optional(),
+  url: z.string().optional(), active: z.boolean().optional(), visible: z.boolean().optional(), pinned: z.boolean().optional(), origin: z.enum(['agent', 'user']).optional(),
 });
 export type CloseExpectation = z.infer<typeof closeExpectation>;
 export interface CloseTabRequest { tabId: number; expect?: CloseExpectation }

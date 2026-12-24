@@ -987,7 +987,7 @@ export function createPlaywright({ host, emitImage, toBytes }) {
     tabs: async (options = {}) => call('userTabs', options),
     /** Borrow one: {tabId} from user.tabs(), or {active:true} for the tab in front, or a unique {url} / {title}. It becomes `page`. */
     claim: async (selector) => { const info = await call('claim', selector ?? {}); const page = pageFor(info); current = page; return page; },
-    /** Close without borrowing: tab ids, or {tabId, expect} to close only if url / active / pinned / origin still match. */
+    /** Close without borrowing: tab ids, or {tabId, expect} to close only if url / active / visible / pinned / origin still match. */
     close: async (tabs) => call('closeUserTabs', { tabs }),
   }, 'user');
   const idOf = (page, api) => {

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- feat: `visible` in `user.tabs()` and in `user.close` conditions: the tab is on screen in some window or split view. `active` names one tab only, so closing with `active: false` could take a tab the user was looking at in another window; the cleanup example uses `visible: false`
 - feat: `user.tabs()` reports `origin`: `agent` for a tab an agent session opened, ended, and could not close; `user` for everything else, tabs handed back included (Kaze GitHub #192). The Chrome extension also reports `pinned` now
 - feat: `user.close([{ tabId, expect: { url, active, pinned, origin } }])` closes a tab only if the conditions still hold right before it closes; `failed` entries carry `code` and `mismatch`. Plain ids work as before. An extension too old to check conditions refuses the call instead of closing
 - fix: a session that ends lets go of a tab it could not close. It stayed claimed by the dead session, so nobody could see, claim or close it
