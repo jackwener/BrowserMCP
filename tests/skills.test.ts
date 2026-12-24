@@ -43,4 +43,9 @@ it('keeps the always-on instructions short and points them at the skill', () => 
     expect(text.length).toBeLessThan(2500);
     expect(text).toContain('skill://browser/SKILL.md');
   }
+  // An embedded remote session also carries its limits, still well within the budget.
+  const remote = buildInstructions({ backend: 'electron', capabilities: ['chrome-api', 'cdp', 'pending'], caller: 'remote' });
+  expect(remote).toContain('Remote session');
+  expect(remote.length).toBeLessThan(2500);
+  expect(guide({ backend: 'electron', capabilities: ['pending'] })).toContain('## In this browser');
 });

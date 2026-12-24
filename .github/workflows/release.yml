@@ -193,11 +193,11 @@ jobs:
         env:
           RELEASE_NOTES: ${{ inputs.notes }}
         run: node scripts/prepare-release.mjs
-      - name: Check types and adapter isolation
+      - name: Check types and embedded contract
         if: ${{ !inputs.skip_tests }}
         run: |
           npm run typecheck
-          npx vitest run tests/embedded-adapters.test.ts tests/embedded-registry.test.ts tests/electron-driver.test.ts tests/api-contract.test.ts
+          npx vitest run tests/embedded-registry.test.ts tests/embedded-scope.test.ts tests/embedded-browser-control.test.ts tests/electron-driver.test.ts tests/api-contract.test.ts
       - name: Build publishable package
         run: |
           npm pack --silent
