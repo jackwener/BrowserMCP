@@ -71,8 +71,8 @@ export function createPwHost(browser: Browser, ctx: SessionContext): PwHost {
   };
   const info = async (t: Tab) => ({ id: t.id, url: await t.url().catch(() => null) ?? 'about:blank' });
   const withUrl = async (t: Tab, value: unknown) => ({ value: outward(t.id, value), __url: await t.url().catch(() => undefined) });
-  /** After a navigation the page's frames changed too: page.frames() is synchronous in the guest. */
-  const frameList = async (t: Tab) => (await t.frames().catch(() => [])).map(f => ({ route: [f.index], url: f.url, name: f.name }));
+  /** After a navigation or DOM change the page's frames may have changed too: page.frames() is synchronous in the guest. */
+  const frameList = async (t: Tab) => (await t.frames().catch(() => [])).map(f => ({ route: f.route ?? [f.index], url: f.url, name: f.name }));
   const navigated = async (t: Tab, value: unknown) => ({ ...await withUrl(t, value), __frames: await frameList(t) });
   /** The HTTP response of the current document, as far as the page can tell (Navigation Timing). */
   const documentResponse = async (t: Tab) => {
@@ -256,7 +256,7 @@ export function createPwHost(browser: Browser, ctx: SessionContext): PwHost {
       });
       noteOutcome(t, p.action, p.locator, r, since);
       const value = p.action === 'select' ? r.selected ?? [] : undefined;
-      return r.navigated || r.effect === 'navigated' ? navigated(t, value) : withUrl(t, value);
+      return r.navigated || r.effect === 'navigated' || r.effect === 'changed' || r.effect === 'unknown' ? navigated(t, value) : withUrl(t, value);
     },
     async query(p) {
       const t = tab(p.page);
@@ -291,7 +291,7 @@ export function createPwHost(browser: Browser, ctx: SessionContext): PwHost {
     },
 
     // ── observation ──
-    async snapshot(p) { const t = tab(p.page); return withUrl(t, await snapshot(t, { depth: p.depth })); },
+    async snapshot(p) { const t = tab(p.page); return navigated(t, await snapshot(t, { depth: p.depth })); },
     async screenshot(p) {
       const t = tab(p.page);
       if (p.path) local('screenshot path');
@@ -347,8 +347,19 @@ export function createPwHost(browser: Browser, ctx: SessionContext): PwHost {
     async mouse(p) {
       const t = tab(p.page);
       const at = state.mouse.get(t.id) ?? { x: 0, y: 0 };
+      const button = p.button ?? 'left';
+      if (p.action === 'click' && !p.delay) {
+        // Route coordinate clicks through the engine so clicks landing on an iframe/OOPIF (including in background
+        // tabs or inside closed shadow roots) target that frame's owning session with local coordinates.
+        try {
+          await t.act({ action: 'click', target: { x: p.x, y: p.y }, ...(button !== 'left' && { button }), ...(p.clickCount && p.clickCount > 1 && { clickCount: p.clickCount }), settleMs: 0 });
+          state.mouse.set(t.id, { x: p.x, y: p.y });
+          return navigated(t, null);
+        } catch (error) {
+          if ((error as { code?: string })?.code !== 'not_found') throw error;
+        }
+      }
       await t.use(async page => {
-        const button = p.button ?? 'left';
         const buttons = { left: 1, right: 2, middle: 4 }[button as 'left'] ?? 1;
         if (p.action === 'move') {
           const steps = Math.max(1, p.steps ?? 1);

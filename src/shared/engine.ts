@@ -133,10 +133,14 @@ export interface ActIO {
   cursor?(x: number, y: number): Promise<unknown>;
   /** Resolve after a navigation the action triggered has finished (or when none started within classifyMs). */
   waitForNavigation?(classifyMs: number, timeoutMs: number): Promise<{ navigated: boolean; url?: string }>;
-  /** When the world is a child frame: the frame's position in the top viewport — input events are dispatched on the tab. */
+  /** Offset from the target document's viewport into the CDP session's input coordinate space (0,0 for an OOPIF's root frame). */
   pointOffset?: { x: number; y: number };
+  /** Offset from the target document's viewport into the top document's viewport (for cursor overlay and reported point). Defaults to pointOffset. */
+  topOffset?: { x: number; y: number };
   /** When the world is a child frame: call the same page-module function in the top document. */
   callTop?(fn: string, args?: unknown, timeoutMs?: number): Promise<unknown>;
+  /** True when a point target landed on an iframe whose document could not be entered to arm a click probe. */
+  unenterableFrameAtPoint?: boolean;
   /** Requests started at or after `since` (Date.now() ms) still in flight, and ms since their last event. */
   network?(since: number): Promise<{ pending: number; idleMs: number }> | { pending: number; idleMs: number };
 }
@@ -166,6 +170,14 @@ async function readActivity(io: ActIO, scan = false): Promise<Activity> {
   return { target, top };
 }
 
+/** A child frame (e.g. a password-manager OOPIF) or execution context vanished while acting on it. */
+function isFrameGoneError(error: unknown): boolean {
+  const code = (error as { code?: string })?.code;
+  if (code === 'frame_unreachable') return true;
+  const msg = String((error as { message?: string })?.message ?? error);
+  return /No frame for given id|Execution context was destroyed|Cannot find context|Session with given id not found|Target closed|Inspected target navigated|detached|has no attachable target/i.test(msg);
+}
+
 /**
  * Wait until the page has reacted to an action: the document is parsed, no request the action started is in flight,
  * and no real DOM change for QUIET_MS, measured from the action itself. Event-based, never a fixed sleep; bounded by capMs.
@@ -175,7 +187,8 @@ async function settle(io: ActIO, since: number, capMs: number): Promise<{ quiet:
   let limit = capMs;
   let pendingRequests = 0;
   while (Date.now() - started < limit) {
-    const page = await (io.call('activity', undefined, 1000) as Promise<ActivityInfo>).catch(() => null); // null: navigation in flight
+    let page = await (io.call('activity', undefined, 1000) as Promise<ActivityInfo>).catch(() => null); // null: navigation in flight or child frame gone
+    if (!page && io.callTop) page = await (io.callTop('activity', undefined, 1000) as Promise<ActivityInfo>).catch(() => null);
     if (page?.ready === 'loading') limit = Math.max(capMs, LOADING_CAP_MS);
     const net = io.network ? await io.network(since) : { pending: 0, idleMs: Number.POSITIVE_INFINITY };
     pendingRequests = net.pending;
@@ -191,8 +204,10 @@ function effectOf(before: Activity, after: Activity, navigated: boolean): { effe
   if (navigated) return { effect: 'navigated' };
   const pairs = [[before.target, after.target], [before.top, after.top]] as const;
   for (const [b, a] of pairs) if (b && a && (a.doc !== b.doc || a.url !== b.url)) return { effect: 'navigated', url: a.url };
-  if (!after.target || !before.target) return { effect: 'unknown' };
   for (const [b, a] of pairs) if (b && a && a.n !== b.n) return { effect: 'changed' };
+  // A child frame that existed before the action vanished while the top document is still alive (e.g. a popup that closes on click).
+  if (before.target && !after.target && after.top) return { effect: 'changed' };
+  if (!after.target || !before.target) return { effect: 'unknown' };
   return { effect: 'none' };
 }
 
@@ -280,9 +295,11 @@ async function performAction(io: ActIO, spec: ActSpec): Promise<ActResult> {
   const timeoutMs = spec.timeoutMs ?? 3000;
   const started = Date.now();
   const r = await resolve(io, spec, spec.target, timeoutMs, started);
+  const topOffset = io.topOffset ?? io.pointOffset;
+  const topX = r.x + (topOffset?.x ?? 0), topY = r.y + (topOffset?.y ?? 0);
   if (io.pointOffset) { r.x += io.pointOffset.x; r.y += io.pointOffset.y; }
-  if (spec.cursor && io.cursor) await io.cursor(r.x, r.y).catch(() => {});
-  const base: ActResult = { ok: true, kind: spec.kind, ref: r.ref, matches_n: r.matches_n, visible_n: r.matches_n, match_level: 'exact', point: { x: Math.round(r.x), y: Math.round(r.y) }, method: 'cdp', hit: r.hit, tag: r.tag, waitedMs: Date.now() - started, selector: r.selector ?? undefined, ...(r.field && { field: r.field }) };
+  if (spec.cursor && io.cursor) await io.cursor(topX, topY).catch(() => {});
+  const base: ActResult = { ok: true, kind: spec.kind, ref: r.ref, matches_n: r.matches_n, visible_n: r.matches_n, match_level: 'exact', point: { x: Math.round(topX), y: Math.round(topY) }, method: 'cdp', hit: r.hit, tag: r.tag, waitedMs: Date.now() - started, selector: r.selector ?? undefined, ...(r.field && { field: r.field }) };
   const focus = () => io.call('focus') as Promise<string>;
   const readValue = () => io.call('readValue') as Promise<string | null>;
   let expectedValue: string | null = null;
@@ -299,13 +316,39 @@ async function performAction(io: ActIO, spec: ActSpec): Promise<ActResult> {
       const mods = modifierMask(spec.modifiers);
       await io.call('armClickProbe');
       await mouse(io, 'mouseMoved', r.x, r.y, 0, 'none', mods);
-      for (let i = 1; i <= count; i++) { await mouse(io, 'mousePressed', r.x, r.y, i, button, mods); await mouse(io, 'mouseReleased', r.x, r.y, i, button, mods); }
-      // A destroyed execution context is retried in a fresh world, where this probe reads 0. Navigation is the delivery signal for that case.
-      let landed = false;
-      try { landed = Boolean(await io.call('readClickProbe', undefined, 1500)); } catch { landed = false; }
+      let goneDuringClick = false;
+      for (let i = 1; i <= count; i++) {
+        try {
+          await mouse(io, 'mousePressed', r.x, r.y, i, button, mods);
+          await mouse(io, 'mouseReleased', r.x, r.y, i, button, mods);
+        } catch (error) {
+          // Clicking inside a child frame (e.g. a password-manager OOPIF) can destroy that frame immediately.
+          if (io.callTop && isFrameGoneError(error)) { goneDuringClick = true; break; }
+          throw error;
+        }
+      }
+      // A destroyed execution context is retried in a fresh world, where this probe reads 0; a destroyed child frame
+      // throws a frame/session-gone error. Navigation, child-frame navigation, or child-frame destruction confirm delivery.
+      let landed = goneDuringClick;
+      let probeGone = goneDuringClick;
+      if (!landed) {
+        try { landed = Boolean(await io.call('readClickProbe', undefined, 1500)); }
+        catch (error) {
+          if ((error as { code?: string })?.code === 'dialog_open') throw error;
+          if (isFrameGoneError(error)) probeGone = true;
+          landed = false;
+        }
+      }
       if (!landed && navWait) {
         const nav = await navWait.catch(() => ({ navigated: false as const }));
         if (nav.navigated) landed = true;
+      }
+      if (!landed) {
+        const afterProbe = await readActivity(io);
+        if (before.target && afterProbe.target && (afterProbe.target.doc !== before.target.doc || afterProbe.target.url !== before.target.url)) landed = true;
+        else if (before.top && afterProbe.top && (afterProbe.top.doc !== before.top.doc || afterProbe.top.url !== before.top.url)) landed = true;
+        else if (probeGone && io.callTop && afterProbe.top) landed = true;
+        else if (io.unenterableFrameAtPoint) landed = true;
       }
       if (!landed) {
         const hint = spec.kind === 'click'
@@ -372,11 +415,12 @@ async function performAction(io: ActIO, spec: ActSpec): Promise<ActResult> {
     case 'drag': {
       if (!spec.to) throw new ActError('missing_target', 'drag needs `to`');
       const dest = await resolve(io, { ...spec, kind: 'hover' }, spec.to, timeoutMs, Date.now());
+      const destTopX = dest.x + (topOffset?.x ?? 0), destTopY = dest.y + (topOffset?.y ?? 0);
       if (io.pointOffset) { dest.x += io.pointOffset.x; dest.y += io.pointOffset.y; }
       await mouse(io, 'mouseMoved', r.x, r.y); await mouse(io, 'mousePressed', r.x, r.y, 1);
       const steps = 8; for (let i = 1; i <= steps; i++) await mouse(io, 'mouseMoved', r.x + (dest.x - r.x) * i / steps, r.y + (dest.y - r.y) * i / steps);
       await mouse(io, 'mouseReleased', dest.x, dest.y, 1);
-      Object.assign(base, { to: { x: Math.round(dest.x), y: Math.round(dest.y) } });
+      Object.assign(base, { to: { x: Math.round(destTopX), y: Math.round(destTopY) } });
       break;
     }
   }

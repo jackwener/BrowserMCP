@@ -4,7 +4,7 @@ import { performAct as run, ActError, frameSteps } from '../../src/shared/engine
 import * as executor from './cdp';
 import { callPage, frameCommand, evaluateInWorld } from './world';
 import { PAGE_GLOBAL } from '../../src/shared/page-contract';
-import { routeFrames } from './frames';
+import { routeFrames, routePoint } from './frames';
 import { networkActivity } from './inflight';
 import { exposeClosedShadowRoots } from './shadow';
 
@@ -41,7 +41,27 @@ async function setFiles(tabId: number, frameId: string | null, files: string[], 
 
 export async function performAct(tabId: number, spec: ActSpec, opts: { aggressive: boolean; cursor?: (x: number, y: number) => Promise<unknown> }): Promise<ActResult> {
   await executor.ensureAttached(tabId, opts.aggressive);
-  const route = typeof spec.target.x === 'number' ? null : await routeFrames(tabId, frameSteps(spec.target.frame), opts.aggressive, true);
+  const steps = frameSteps(spec.target.frame);
+  if (typeof spec.target.x === 'number' && typeof spec.target.y === 'number') {
+    const base = steps.length ? await routeFrames(tabId, steps, opts.aggressive, true) : null;
+    const start = base ?? { frameId: null, offset: { x: 0, y: 0 }, topOffset: { x: 0, y: 0 } };
+    const routed = await routePoint(tabId, start, spec.target.x, spec.target.y, opts.aggressive);
+    await exposeClosedShadowRoots(tabId, routed.frameId, opts.aggressive);
+    const { frame: _frame, ...target } = spec.target;
+    return run({
+      call: (fn, args, timeoutMs) => callPage(tabId, routed.frameId, fn, args, opts.aggressive, timeoutMs),
+      cdp: (method, params) => frameCommand(tabId, routed.frameId, method, params ?? {}, opts.aggressive),
+      setFiles: files => setFiles(tabId, routed.frameId, files, opts.aggressive),
+      cursor: opts.cursor,
+      waitForNavigation: (classifyMs, timeoutMs) => waitForNavigation(tabId, classifyMs, timeoutMs),
+      pointOffset: routed.offset,
+      topOffset: routed.topOffset,
+      ...(routed.frameId !== null && { callTop: (fn: string, args?: unknown, timeoutMs?: number) => callPage(tabId, null, fn, args, opts.aggressive, timeoutMs) }),
+      ...(routed.unenterableFrame && { unenterableFrameAtPoint: true }),
+      network: since => networkActivity(tabId, since),
+    }, { ...spec, target: { ...target, x: routed.x, y: routed.y } });
+  }
+  const route = await routeFrames(tabId, steps, opts.aggressive, true);
   await exposeClosedShadowRoots(tabId, route?.frameId ?? null, opts.aggressive);
   if (route) {
     const { frame: _frame, ...target } = spec.target;
@@ -51,18 +71,20 @@ export async function performAct(tabId: number, spec: ActSpec, opts: { aggressiv
         // resolve scrolls the element and can move every ancestor iframe. Input coordinates must use the
         // post-scroll offsets, not the positions captured while initially entering the frame chain.
         if (fn === 'resolve' && (result as { ok?: boolean })?.ok) {
-          const current = await routeFrames(tabId, frameSteps(spec.target.frame), opts.aggressive);
+          const current = await routeFrames(tabId, steps, opts.aggressive);
           if (!current || current.frameId !== route.frameId) throw new ActError('frame_unreachable', 'The frame changed during element resolution', 'Observe and locate the target again.');
           Object.assign(route.offset, current.offset);
+          Object.assign(route.topOffset, current.topOffset);
         }
         return result;
       },
-      // DOM.* must address the frame's own session (node ids are per session); Input.* is dispatched on the tab and routed by Chrome
-      cdp: (method, params) => method.startsWith('DOM.') ? frameCommand(tabId, route.frameId, method, params ?? {}, opts.aggressive) : executor.sendDebuggerCommand({ tabId }, method, params),
+      // Dispatch DOM.* and Input.* to the frame's owning session (OOPIF session with local coords, or root session for in-process frames).
+      cdp: (method, params) => frameCommand(tabId, route.frameId, method, params ?? {}, opts.aggressive),
       setFiles: files => setFiles(tabId, route.frameId, files, opts.aggressive),
       cursor: opts.cursor,
       waitForNavigation: (classifyMs, timeoutMs) => waitForNavigation(tabId, classifyMs, timeoutMs),
       pointOffset: route.offset,
+      topOffset: route.topOffset,
       // A click in a frame often changes the page around it (closes the dialog that holds the frame).
       ...(route.frameId !== null && { callTop: (fn: string, args?: unknown, timeoutMs?: number) => callPage(tabId, null, fn, args, opts.aggressive, timeoutMs) }),
       network: since => networkActivity(tabId, since),

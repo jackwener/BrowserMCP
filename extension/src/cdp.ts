@@ -97,6 +97,8 @@ const networkCaptures = new Map<number, NetworkCaptureState>();
 export interface PendingDialog { type: 'alert' | 'confirm' | 'prompt' | 'beforeunload'; message: string; defaultPrompt?: string; url?: string; openedAt: number; /** CDP session that reported it (an OOPIF child session); undefined = root */ sessionId?: string }
 const dialogs = new Map<number, PendingDialog>();
 const dialogWaiters = new Map<number, Set<(d: PendingDialog) => void>>();
+/** In-flight commands on an OOPIF child session: fail immediately on Target.detachedFromTarget instead of waiting out the CDP timeout. */
+const sessionDetachWaiters = new Map<string, Set<() => void>>();
 
 /** Console messages + uncaught exceptions per tab (ring buffer), captured from Runtime events while attached. */
 interface ConsoleEntry { seq: number; level: 'debug' | 'info' | 'log' | 'warn' | 'error'; message: string; timestamp: string; url?: string; line?: number }
@@ -217,6 +219,15 @@ async function sendDebuggerCommandOnce<T>(target: chrome.debugger.Debuggee, meth
   const commandPromise = (params === undefined
     ? chrome.debugger.sendCommand(target, method)
     : chrome.debugger.sendCommand(target, method, params)) as Promise<T>;
+  const childSession = (target as { sessionId?: string }).sessionId;
+  const sessionKey = tabId !== undefined && childSession ? `${tabId}:${childSession}` : undefined;
+  let onSessionDetach: (() => void) | undefined;
+  const detachPromise = sessionKey ? new Promise<never>((_, reject) => {
+    onSessionDetach = () => reject(Object.assign(new Error(`Session with given id not found (${method} interrupted by target detach)`), { code: 'frame_unreachable' }));
+    let set = sessionDetachWaiters.get(sessionKey);
+    if (!set) sessionDetachWaiters.set(sessionKey, set = new Set());
+    set.add(onSessionDetach);
+  }) : null;
   // If the timeout wins the race, the command promise may still reject much
   // later (e.g. debugger detach on tab close) — swallow that on a side branch
   // so it never surfaces as an unhandled rejection in the service worker.
@@ -225,6 +236,7 @@ async function sendDebuggerCommandOnce<T>(target: chrome.debugger.Debuggee, meth
     return await Promise.race([
       commandPromise,
       ...(dialogPromise ? [dialogPromise] : []),
+      ...(detachPromise ? [detachPromise] : []),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(Object.assign(new Error(
           `CDP command ${method} timed out after ${Math.round(timeoutMs / 1000)}s — the page may be blocked by a native dialog (alert/confirm/print)`,
@@ -234,7 +246,7 @@ async function sendDebuggerCommandOnce<T>(target: chrome.debugger.Debuggee, meth
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     // Invalidate the attachment for the next operation, never replay a dispatched command.
-    if (tabId !== undefined && /Debugger is not attached|Detached while|Target closed|not attached/i.test(msg)) {
+    if (tabId !== undefined && !childSession && /Debugger is not attached|Detached while|Target closed|not attached/i.test(msg)) {
       attached.delete(tabId);
       throw Object.assign(new Error(msg), { code: 'detached_mid_command' });
     }
@@ -242,6 +254,11 @@ async function sendDebuggerCommandOnce<T>(target: chrome.debugger.Debuggee, meth
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     if (waiter && tabId !== undefined) dialogWaiters.get(tabId)?.delete(waiter);
+    if (sessionKey && onSessionDetach) {
+      const set = sessionDetachWaiters.get(sessionKey);
+      set?.delete(onSessionDetach);
+      if (set && !set.size) sessionDetachWaiters.delete(sessionKey);
+    }
   }
 }
 
@@ -566,7 +583,18 @@ function noteOopif(tabId: number, info: { targetId: string; type: string; url: s
 function trackOopifs(source: chrome.debugger.Debuggee, method: string, params: any): void {
   const tabId = source.tabId; if (!tabId) return;
   if (method === 'Target.attachedToTarget' && params?.sessionId && params?.targetInfo) noteOopif(tabId, params.targetInfo, params.sessionId, (source as { sessionId?: string }).sessionId);
-  else if (method === 'Target.detachedFromTarget' && params?.targetId) oopifByTab.get(tabId)?.delete(params.targetId);
+  else if (method === 'Target.detachedFromTarget') {
+    const map = oopifByTab.get(tabId);
+    if (map) {
+      if (params?.targetId) map.delete(params.targetId);
+      if (params?.sessionId) for (const [id, entry] of map) if (entry.sessionId === params.sessionId) map.delete(id);
+    }
+    if (params?.sessionId) {
+      const k = `${tabId}:${params.sessionId}`;
+      const waiters = sessionDetachWaiters.get(k);
+      if (waiters) { sessionDetachWaiters.delete(k); for (const fail of [...waiters]) fail(); }
+    }
+  }
   else if (method === 'Target.targetInfoChanged' && params?.targetInfo?.targetId) { const e = oopifByTab.get(tabId)?.get(params.targetInfo.targetId); if (e) e.url = params.targetInfo.url; }
 }
 
@@ -608,13 +636,14 @@ export async function sendCommandInFrameTarget(
   return sendDebuggerCommand(target, method, params, timeoutMs);
 }
 
-export interface FrameEntry { index: number; frameId: string; url: string; name: string; crossOrigin: boolean; /** lives in its own renderer process (site isolation) */ oopif: boolean }
+export interface FrameEntry { index: number; route: number[]; frameId: string; url: string; name: string; crossOrigin: boolean; /** lives in its own renderer process (site isolation) */ oopif: boolean }
 type FrameNode = { frame: { id: string; url: string; name?: string }; childFrames?: FrameNode[] };
 
 /**
  * Every child frame of the tab in one stable list: the root session's frame tree (in-process frames, document order)
- * merged with the tab's out-of-process iframe targets, each with its own subtree. Under site isolation an OOPIF is a
- * separate target and never appears in the root tree, so enumeration and frame-scoped evaluate must share this list.
+ * merged with the tab's out-of-process iframe targets, each with its own subtree and exact per-document index route.
+ * Under site isolation an OOPIF is a separate target and never appears in the root tree, so enumeration and frame-scoped
+ * evaluate must share this list.
  */
 export async function listFrames(tabId: number): Promise<FrameEntry[]> {
   await ensureAttached(tabId);
@@ -627,43 +656,61 @@ export async function listFrames(tabId: number): Promise<FrameEntry[]> {
   const index = (node: FrameNode) => { for (const c of node.childFrames ?? []) { inTree.set(c.frame.id, c.frame); index(c); } };
   index(root);
   seen.add(root.frame.id);
-  const push = (f: { id: string; url: string; name?: string }, oopif: boolean) => {
+  const push = (f: { id: string; url: string; name?: string }, route: number[], oopif: boolean) => {
     if (seen.has(f.id)) return; seen.add(f.id);
     const o = origin(f.url);
-    out.push({ index: out.length, frameId: f.id, url: f.url, name: f.name ?? '', crossOrigin: oopif || o === null || o === 'null' || o !== top, oopif });
+    out.push({ index: out.length, route, frameId: f.id, url: f.url, name: f.name ?? '', crossOrigin: oopif || o === null || o === 'null' || o !== top, oopif });
   };
-  // Frames come from the DOM in document order: every <iframe>/<frame> node carries its frameId, in-process or not
-  // (a tab-scoped Target.getTargets does not list out-of-process iframes; the root frame tree does not contain them).
+  // Frames come from the DOM in document order (piercing open and closed shadow roots): every <iframe>/<frame> node
+  // carries its frameId, in-process or not, and its index within its own document matches frameProbe({ step: i }).
   type DomNode = { nodeName?: string; frameId?: string; children?: DomNode[]; contentDocument?: DomNode; shadowRoots?: DomNode[] };
-  const iframeIds = (doc: DomNode): string[] => {
-    const ids: string[] = [];
-    const walk = (n: DomNode) => { if ((n.nodeName === 'IFRAME' || n.nodeName === 'FRAME') && n.frameId) ids.push(n.frameId); for (const c of n.children ?? []) walk(c); for (const c of n.shadowRoots ?? []) walk(c); if (n.contentDocument) walk(n.contentDocument); };
+  const directIframes = (doc: DomNode): Array<{ frameId: string; contentDocument?: DomNode }> => {
+    const list: Array<{ frameId: string; contentDocument?: DomNode }> = [];
+    const walk = (n: DomNode) => {
+      if ((n.nodeName === 'IFRAME' || n.nodeName === 'FRAME') && n.frameId) {
+        list.push({ frameId: n.frameId, contentDocument: n.contentDocument });
+        return; // Do not flatten nested contentDocument frames into this document's index list.
+      }
+      for (const c of n.children ?? []) walk(c);
+      for (const c of n.shadowRoots ?? []) walk(c);
+    };
     walk(doc);
-    return ids;
+    return list;
   };
-  const visit = async (target: chrome.debugger.Debuggee, oopif: boolean, depth: number): Promise<void> => {
+  const visitDoc = async (doc: DomNode, oopif: boolean, parentRoute: number[], depth: number): Promise<void> => {
     if (depth > 4) return;
-    let ids: string[] = [];
-    try { const { root: doc } = await sendDebuggerCommand(target, 'DOM.getDocument', { depth: -1, pierce: true }, 5_000) as { root: DomNode }; ids = iframeIds(doc); } catch { return; }
-    for (const id of ids) {
+    const list = directIframes(doc);
+    for (let i = 0; i < list.length; i++) {
+      const { frameId: id, contentDocument } = list[i];
       if (seen.has(id)) continue;
+      const route = [...parentRoute, i];
       const known = inTree.get(id);
-      if (known) { push(known, oopif); continue; } // in-process (relative to this session): described by the frame tree
+      if (known) {
+        push(known, route, oopif);
+        if (contentDocument) await visitDoc(contentDocument, oopif, route, depth + 1);
+        continue;
+      }
       // not in this session's tree → its own process: attach to the iframe target (targetId == frameId) and read its tree
       try {
         const child = await frameDebuggee(tabId, id);
         const { frameTree } = await sendDebuggerCommand(child, 'Page.getFrameTree', undefined, 3_000) as { frameTree: FrameNode };
-        push({ id, url: frameTree.frame.url, name: frameTree.frame.name }, true);
+        push({ id, url: frameTree.frame.url, name: frameTree.frame.name }, route, true);
         const sub = (n: FrameNode) => { for (const c of n.childFrames ?? []) { inTree.set(c.frame.id, c.frame); sub(c); } };
         sub(frameTree);
-        await visit(child, true, depth + 1);
+        await visitTarget(child, true, route, depth + 1);
       } catch (e) {
-        push({ id, url: '' }, true);
+        push({ id, url: '' }, route, true);
         console.warn(`[browsermcp] frame ${id}: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
   };
-  await visit({ tabId }, false, 0);
+  const visitTarget = async (target: chrome.debugger.Debuggee, oopif: boolean, parentRoute: number[], depth: number): Promise<void> => {
+    if (depth > 4) return;
+    let doc: DomNode;
+    try { ({ root: doc } = await sendDebuggerCommand(target, 'DOM.getDocument', { depth: -1, pierce: true }, 5_000) as { root: DomNode }); } catch { return; }
+    await visitDoc(doc, oopif, parentRoute, depth);
+  };
+  await visitTarget({ tabId }, false, [], 0);
   return out;
 }
 

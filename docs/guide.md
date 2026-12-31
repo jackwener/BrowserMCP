@@ -64,7 +64,7 @@ await page.getByRole('button', { name: 'Delete' }).click();
 
 ## When something blocks
 
-- A login wall or captcha: `await session.reportIssue(page, 'auth_required')` and tell the user which tab needs them.
+- A login wall or captcha: if a password manager or passkey extension prompt is shown on the page, interact with it directly; call `await session.reportIssue(page, 'auth_required')` and tell the user which tab needs them only when human unlock, biometrics, captcha, or manual credentials are required.
 - `strict mode violation`: the locator matched several elements, listed with refs. Pick one with `page.getByRef`, `.filter({ hasText })`, a container, or `.first()`.
 - Other error codes and what to do: the `errors` topic.
 

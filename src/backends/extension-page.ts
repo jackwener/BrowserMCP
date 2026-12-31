@@ -158,7 +158,7 @@ class ExtensionPage implements ExtensionRuntimePage {
   /** Page-side performance entries (fallback when CDP capture is unavailable) — a pure helper script, not a locator. */
   async networkRequests(includeStatic = false): Promise<unknown[]> { const r = await this.evaluate(networkRequestsJs(includeStatic)); return Array.isArray(r) ? r : []; }
   async waitForDownload(afterSequence: number, timeoutMs = 30_000): Promise<DownloadWaitResult> { return (await this.send('wait-download', { afterSequence, timeoutMs })).data as DownloadWaitResult; }
-  async frames(): Promise<Array<{ index: number; frameId: string; url: string; name: string }>> { const r = await this.send('frames'); return Array.isArray(r.data) ? r.data as Array<{ index: number; frameId: string; url: string; name: string }> : []; }
+  async frames(): Promise<Array<{ index: number; route?: FrameStep[]; frameId: string; url: string; name: string }>> { const r = await this.send('frames'); return Array.isArray(r.data) ? r.data as Array<{ index: number; route?: FrameStep[]; frameId: string; url: string; name: string }> : []; }
   async evaluateInFrame(js: string, frame: FrameStep | FrameStep[], timeoutMs?: number): Promise<unknown> {
     if (!this.bridge.extensionFeatures.includes('frame-evaluate')) throw new ActError('capability_unavailable', 'The connected extension does not support frame-routed page evaluation.', 'Update/reload the extension. Main-document evaluation remains available.');
     return this.evaluateCommand(js, { frame, timeoutMs });

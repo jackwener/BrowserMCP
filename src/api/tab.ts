@@ -605,7 +605,7 @@ export class Tab {
   }
   /** Fetch JSON through the page (its cookies and origin) after verifying the endpoint. */
   async fetchJson(url: string, opts: Record<string, unknown> = {}): Promise<unknown> { return this.use((p) => p.fetchJson(url, opts as never)); }
-  async frames(): Promise<Array<{ index: number; frameId: string; url: string; name: string; crossOrigin?: boolean; oopif?: boolean }>> { return this.use((p) => p.frames()); }
+  async frames(): Promise<Array<{ index: number; route?: FrameStep[]; frameId: string; url: string; name: string; crossOrigin?: boolean; oopif?: boolean }>> { return this.use((p) => p.frames()); }
   /** Wait for the page download begun after a tab.act cursor, then check Chrome's file state. */
   async download(download: NonNullable<ActionOutcome['download']>, timeoutMs = 30_000): Promise<DownloadWaitResult> {
     if (!download || download.tab !== this.id || !Number.isSafeInteger(download.afterSequence) || download.afterSequence < 0) throw new ActionError('invalid_args', 'Pass the download object returned by an action on this tab.', 'Use await tab.download(result.download).');

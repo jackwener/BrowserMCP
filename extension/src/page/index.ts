@@ -22,6 +22,15 @@ function injected(): Injected {
   return i;
 }
 
+function containsCrossShadow(parent: Node, node: Node): boolean {
+  for (let cur: Node = node; ;) {
+    if (parent === cur || parent.contains(cur)) return true;
+    const host = (cur.getRootNode() as ShadowRoot).host;
+    if (!host) return false;
+    cur = host;
+  }
+}
+
 function query(selector: string, root: Node = document): Element[] {
   const i = injected();
   const run = (parsed: any, scope: Node): Element[] => {
@@ -29,15 +38,7 @@ function query(selector: string, root: Node = document): Element[] {
     if (at < 0) return i.querySelectorAll(parsed, scope) as Element[];
     const el = requireRef(parsed.parts[at].body);
     const scopes: Node[] = at ? run({ ...parsed, parts: parsed.parts.slice(0, at) }, scope) : [scope];
-    const inside = scopes.some(parent => {
-      let node: Node = el;
-      for (;;) {
-        if (parent === node || parent.contains(node)) return true;
-        const host = (node.getRootNode() as ShadowRoot).host;
-        if (!host) return false;
-        node = host;
-      }
-    });
+    const inside = scopes.some(parent => containsCrossShadow(parent, el));
     if (!inside) return [];
     return at + 1 === parsed.parts.length ? [el] : run({ ...parsed, parts: parsed.parts.slice(at + 1) }, el);
   };
@@ -292,9 +293,22 @@ export async function resolve(args: ResolveArgs): Promise<ResolveOutcome> {
   };
 }
 
+/** Element at viewport (x, y), piercing open and adopted closed shadow roots. */
+function deepElementFromPoint(x: number, y: number): Element | null {
+  let el = document.elementFromPoint(x, y);
+  const seen = new Set<Node>();
+  while (el && el.shadowRoot && !seen.has(el.shadowRoot)) {
+    seen.add(el.shadowRoot);
+    const inner = el.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === el) break;
+    el = inner;
+  }
+  return el;
+}
+
 /** Remember the element under a viewport point for a point-targeted action. */
 export function pointInfo(args: { x: number; y: number }): PointInfo | null {
-  const el = document.elementFromPoint(args.x, args.y);
+  const el = deepElementFromPoint(args.x, args.y);
   if (!el) return null;
   rememberActionTarget(el);
   const tag = el.tagName.toLowerCase();
@@ -401,32 +415,72 @@ Object.defineProperty(Element.prototype, 'shadowRoot', {
   configurable: true, enumerable: true,
   get(this: Element) { return nativeShadowRoot.call(this) ?? adoptedRoots.get(this) ?? null; },
 });
+const OWN_LAYERS = new Set(['browsermcp-overlay-root', 'browsermcp-annotate']);
+const ownLayer = (node: Node | null): boolean => node instanceof Element && OWN_LAYERS.has(node.id);
 const SHADOW_HOST_TAGS = new Set(['ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'BODY', 'DIV', 'FOOTER', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'MAIN', 'NAV', 'P', 'SECTION', 'SPAN']);
-/** Elements asked about once: a custom element after it is defined (it attaches its root then), any other host once. */
-const shadowChecked = new WeakSet<Element>();
-const MAX_SHADOW_CANDIDATES = 40;
+const DOCUMENT_NON_OVERLAY_TAGS = new Set(['HEAD', 'BODY', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+/** Checked state bitmask per host: 1=checked, 2=checked while :defined, 4=checked while :popover-open. */
+const shadowChecked = new WeakMap<Element, number>();
+const MAX_SHADOW_CANDIDATES = 64;
+function shadowCheckState(el: Element, custom: boolean, prev: number): number {
+  const hasPopover = el.hasAttribute('popover');
+  // Fast steady-state path: already checked in all applicable states.
+  if (!hasPopover && ((custom && (prev & 3) === 3) || (!custom && (prev & 1) === 1))) return prev;
+  let state = 1;
+  if (custom && el.matches(':defined')) state |= 2;
+  if (hasPopover) {
+    try { if (el.matches(':popover-open')) state |= 4; } catch { /* unsupported pseudo-class */ }
+  }
+  return state;
+}
 /**
- * Elements that may host a closed shadow root, for the host to check through CDP: custom elements, and plain host-capable
- * elements that render a box but have no content of their own (the content is in the shadow tree). Each is returned once.
+ * Elements that may host a closed shadow root, for the host to check through CDP: custom elements (including
+ * unregistered ones such as extension overlays that never call customElements.define), popover hosts, overlays
+ * mounted directly on <html> or <body>, and empty host-capable elements including 0x0 fixed/top-layer portals.
+ * Prioritized so extension overlays are never starved by hundreds of light-DOM elements, and re-checked only
+ * when an element upgrades (:defined) or opens as a popover (:popover-open).
  */
 export function closedShadowCandidates(): Element[] {
-  const out: Element[] = [];
-  const visit = (root: Document | ShadowRoot) => {
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-    for (let n = walker.nextNode() as Element | null; n && out.length < MAX_SHADOW_CANDIDATES; n = walker.nextNode() as Element | null) {
+  const tier1: Array<{ el: Element; state: number }> = [];
+  const tier2: Array<{ el: Element; state: number }> = [];
+  const tier3: Array<{ el: Element; state: number }> = [];
+  const visit = (root: Document | ShadowRoot, inShadow: boolean) => {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, (node) => ownLayer(node) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT);
+    for (let n = walker.nextNode() as Element | null; n; n = walker.nextNode() as Element | null) {
       const shadow = n.shadowRoot;
-      if (shadow) { visit(shadow); continue; }
-      if (shadowChecked.has(n)) continue;
+      if (shadow) { visit(shadow, true); continue; }
       const custom = n.localName.includes('-');
-      if (custom) { if (!n.matches(':defined')) continue; }
-      else if (!SHADOW_HOST_TAGS.has(n.tagName) || n.childElementCount || (n.textContent ?? '').trim()) continue;
-      else { const r = n.getBoundingClientRect(); if (!r.width || !r.height) continue; }
-      shadowChecked.add(n);
-      out.push(n);
+      if (!custom && !SHADOW_HOST_TAGS.has(n.tagName)) continue;
+      const prev = shadowChecked.get(n) ?? 0;
+      const state = shadowCheckState(n, custom, prev);
+      if ((prev & state) === state) continue;
+      const underHtml = !inShadow && n.parentElement === document.documentElement && !DOCUMENT_NON_OVERLAY_TAGS.has(n.tagName);
+      const popover = n.hasAttribute('popover');
+      if (underHtml || popover || (custom && !(state & 2))) {
+        tier1.push({ el: n, state });
+        continue;
+      }
+      const empty = !n.childElementCount && !(n.textContent ?? '').trim();
+      if (!custom && !empty) continue;
+      const underBody = !inShadow && n.parentElement === document.body;
+      if (inShadow || underBody) {
+        tier2.push({ el: n, state });
+        continue;
+      }
+      if (!custom) {
+        const r = n.getBoundingClientRect();
+        if (!r.width || !r.height) {
+          // Leave display:none hosts unchecked so they are inspected if shown later.
+          try { if (getComputedStyle(n).display === 'none') continue; } catch { continue; }
+        }
+      }
+      tier3.push({ el: n, state });
     }
   };
-  visit(document);
-  return out;
+  visit(document, false);
+  const picked = [...tier1, ...tier2, ...tier3].slice(0, MAX_SHADOW_CANDIDATES);
+  for (const { el, state } of picked) shadowChecked.set(el, (shadowChecked.get(el) ?? 0) | state);
+  return picked.map(item => item.el);
 }
 /** Called by the host on a closed ShadowRoot it resolved into this world. */
 export function adoptShadowRoot(root: unknown): boolean {
@@ -442,12 +496,10 @@ export function adoptShadowRoot(root: unknown): boolean {
 // Mutations that are not the page reacting are ignored: our own overlay layers, attribute writes that keep the old
 // value (sites that rewrite a class every frame), and repeated style writes on one element (animation loops). A style
 // write counts once it is the first on its element for STYLE_REPEAT_MS, so a menu shown with style.display still counts.
-const OWN_LAYERS = new Set(['browsermcp-overlay-root', 'browsermcp-annotate']);
 const STYLE_REPEAT_MS = 200;
 const activityState = { n: 0, last: performance.now(), installed: performance.now() };
 const watchedDocuments = new WeakSet<Document | ShadowRoot>();
 const styledAt = new WeakMap<Node, number>();
-const ownLayer = (node: Node | null): boolean => node instanceof Element && OWN_LAYERS.has(node.id);
 function bump(at: number): void { activityState.n++; activityState.last = at; }
 function watchDocument(doc: Document | ShadowRoot, counted: boolean): void {
   if (watchedDocuments.has(doc)) return;
@@ -486,7 +538,9 @@ function watchShadowRoots(root: Document | ShadowRoot, counted: boolean): void {
   }
 }
 function watchFrames(doc: Document, counted: boolean): void {
-  for (const frame of doc.querySelectorAll('iframe,frame')) {
+  let frames: Iterable<Element>;
+  try { frames = query('css=iframe,frame', doc); } catch { frames = doc.querySelectorAll('iframe,frame'); }
+  for (const frame of frames) {
     let child: Document | null = null;
     try { child = (frame as HTMLIFrameElement).contentDocument; } catch { child = null; }
     if (!child) continue; // cross-origin: its own world reports it
@@ -518,16 +572,29 @@ export function activity(args: { scan?: boolean } = {}): ActivityInfo {
 // ── frames ──
 let probedFrame: Element | null = null;
 export function frameElement(): Element | null { return probedFrame?.isConnected ? probedFrame : null; }
-export function frameProbe(args: { step: string | number; scroll?: boolean }): FrameProbeResult {
-  probedFrame = null;
-  const list = typeof args.step === 'number' ? [...document.querySelectorAll('iframe,frame')] : query(args.step);
-  const fe = (typeof args.step === 'number' ? list[args.step] : list[0]) as HTMLIFrameElement | undefined;
-  if (!fe || !/^(IFRAME|FRAME)$/.test(fe.tagName)) return { found: false };
+/** Every iframe/frame element in this document in document order, piercing open and adopted closed shadow roots. */
+export function frameElements(): Element[] { return query('css=iframe,frame'); }
+function probeFrameElement(fe: HTMLIFrameElement, scroll = false): FrameProbeResult {
   probedFrame = fe;
   let sameOrigin = false; try { sameOrigin = Boolean(fe.contentWindow && fe.contentWindow.document); } catch { sameOrigin = false; }
-  if (args.scroll) try { fe.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior }); } catch { /* not scrollable */ }
+  if (scroll) try { fe.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior }); } catch { /* not scrollable */ }
   const r = fe.getBoundingClientRect();
-  return { found: true, sameOrigin, x: r.left + fe.clientLeft, y: r.top + fe.clientTop, src: fe.src || '' };
+  const cs = getComputedStyle(fe);
+  return { found: true, sameOrigin, x: r.left + fe.clientLeft + (parseFloat(cs.paddingLeft) || 0), y: r.top + fe.clientTop + (parseFloat(cs.paddingTop) || 0), src: fe.src || '' };
+}
+export function frameProbe(args: { step: string | number; scroll?: boolean }): FrameProbeResult {
+  probedFrame = null;
+  const list = typeof args.step === 'number' ? query('css=iframe,frame') : query(args.step);
+  const fe = (typeof args.step === 'number' ? list[args.step] : list[0]) as HTMLIFrameElement | undefined;
+  if (!fe || !/^(IFRAME|FRAME)$/.test(fe.tagName)) return { found: false };
+  return probeFrameElement(fe, args.scroll);
+}
+/** If viewport point (x, y) lands on an iframe/frame (including inside shadow roots), remember it and report its content box origin. */
+export function frameAtPoint(args: { x: number; y: number }): FrameProbeResult {
+  probedFrame = null;
+  const fe = deepElementFromPoint(args.x, args.y) as HTMLIFrameElement | null;
+  if (!fe || !/^(IFRAME|FRAME)$/.test(fe.tagName)) return { found: false };
+  return probeFrameElement(fe, false);
 }
 export function clearFrameProbe(): void { probedFrame = null; }
 
@@ -630,7 +697,7 @@ function skipRead(el: Element | null, visible: WeakMap<Element, boolean>): boole
   while (el) {
     const tag = el.tagName;
     if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return true;
-    if (el.id === 'browsermcp-annotate') return true;
+    if (ownLayer(el)) return true;
     if (el.hasAttribute('hidden')) return true;
     const cached = visible.get(el);
     if (cached === false) return true;
@@ -657,7 +724,7 @@ function shownText(root: Element): string {
     for (const n of node.childNodes) {
       if (node instanceof HTMLDetailsElement && !node.open && n.nodeName !== 'SUMMARY') continue;
       if (n.nodeType === Node.TEXT_NODE) { if (textShown) parts.push(n.textContent ?? ''); continue; }
-      if (!(n instanceof Element) || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(n.tagName) || n.id === 'browsermcp-annotate' || n.hasAttribute('hidden')) continue;
+      if (!(n instanceof Element) || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(n.tagName) || ownLayer(n) || n.hasAttribute('hidden')) continue;
       // display:none and opacity:0 hide the whole subtree; ancestors were already checked on the way down.
       const style = getComputedStyle(n);
       if (style.display === 'none' || style.opacity === '0') continue;
@@ -679,7 +746,8 @@ function shownElement(el: Element): boolean {
 }
 function pageLines(): Array<{ node: Node; text: string }> {
   const out: Array<{ node: Node; text: string }> = [];
-  if (!document.body) return out;
+  const docRoot = document.documentElement ?? document.body;
+  if (!docRoot) return out;
   const visible = new WeakMap<Element, boolean>();
   const visit = (root: Node) => {
     for (const n of root.childNodes) {
@@ -696,7 +764,7 @@ function pageLines(): Array<{ node: Node; text: string }> {
       }
     }
   };
-  visit(document.body);
+  visit(docRoot);
   return out;
 }
 
@@ -851,59 +919,75 @@ function selectionToken(el: Element): string | null {
   return [...el.classList].find(t => SELECTED_TOKEN.test(t))!;
 }
 
+/** Roots to snapshot for a full-document capture: <body> plus any extension/portal overlays mounted directly under <html>. */
+function documentAriaRoots(): Element[] {
+  if (!document.body) return document.documentElement ? [document.documentElement] : [];
+  const roots: Element[] = [document.body];
+  for (const child of document.documentElement?.children ?? []) {
+    if (!DOCUMENT_NON_OVERLAY_TAGS.has(child.tagName) && !ownLayer(child)) roots.push(child);
+  }
+  return roots;
+}
+
 export function aria(args: AriaArgs = {}): string {
   const root = observationRoot(args);
   const i = injected();
   annotatedRefs = [];
-  const raw: string = i.ariaSnapshot(root === document ? document.body || document.documentElement : root, { mode: 'ai' });
   resetRefsIfEngineChanged();
-  // Resolve native refs through the same engine that emitted them, synchronously within this capture.
-  const elements = new Map<string, Element>();
-  for (const line of raw.split('\n')) {
-    const match = ARIA_REF_LINE.exec(line);
-    if (!match) continue;
-    let refs: Element[];
-    try { refs = i.querySelectorAll(i.parseSelector(`aria-ref=${match[2]}`), document); }
-    catch { refs = []; }
-    const el = refs[0];
-    if (refs.length !== 1 || !el?.isConnected || el.ownerDocument !== document) {
-      throw pageError('snapshot_ref_unavailable', `Could not resolve captured ref ${match[2]}.`, 'Retry the snapshot; if it repeats, read the element with a locator (innerText, getAttribute).');
-    }
-    elements.set(match[2], el);
-  }
+  const targets = root === document ? documentAriaRoots() : [root as Element];
   const out: string[] = [];
-  let dropBelow: number | null = null; // indent depth of a dropped (offscreen) node: its deeper children go too
-  for (const line of raw.split('\n')) {
-    const indent = line.length - line.trimStart().length;
-    if (dropBelow !== null) { if (indent > dropBelow) continue; dropBelow = null; }
-    const m = ARIA_REF_LINE.exec(line);
-    if (!m) { out.push(line); continue; }
-    const el = elements.get(m[2])!;
-    // pin the line to the element's stable ref (identity is independent of the viewport filter below)
-    const empty = !m[4] && !m[1].includes(' "') && isEmptySlot(el);
-    const hints = stateHints(el, empty);
-    const closing = hints && m[3].endsWith("'") ? m[3].slice(0, -1) + hints + "'" : m[3] + hints;
-    const ref = stableRefOf(el);
-    const shown = /^\s*-\s'?([\w-]+)(?: "((?:[^"\\]|\\.)*)")?/.exec(m[1]);
-    if (shown) {
-      let name = '';
-      try { name = shown[2] ? JSON.parse(`"${shown[2]}"`) : ''; } catch { /* not a JSON string: no re-find */ }
-      refShown.delete(ref); refShown.set(ref, { role: shown[1], name });
-      if (refShown.size > 5000) refShown.delete(refShown.keys().next().value!);
+  const inAx = new Set<Element>();
+  const captureOne = (target: Element) => {
+    const raw: string = i.ariaSnapshot(target, { mode: 'ai' });
+    if (!raw) return;
+    // Resolve native refs through the same engine that emitted them, synchronously before any next ariaSnapshot overwrites them.
+    const elements = new Map<string, Element>();
+    for (const line of raw.split('\n')) {
+      const match = ARIA_REF_LINE.exec(line);
+      if (!match) continue;
+      let refs: Element[];
+      try { refs = i.querySelectorAll(i.parseSelector(`aria-ref=${match[2]}`), document); }
+      catch { refs = []; }
+      const el = refs[0];
+      if (refs.length !== 1 || !el?.isConnected || el.ownerDocument !== document) {
+        throw pageError('snapshot_ref_unavailable', `Could not resolve captured ref ${match[2]}.`, 'Retry the snapshot; if it repeats, read the element with a locator (innerText, getAttribute).');
+      }
+      elements.set(match[2], el);
+      inAx.add(el);
     }
-    let rline = m[1] + ref + closing + (m[4] ?? '');
-    // a ref opens that branch even when it is off screen; viewport is not a page of the tree.
-    // An empty slot has no box of its own: it is on screen where its record is.
-    if (args.viewport && !args.ref && !intersectsViewport(empty && el.parentElement ? el.parentElement : el)) { dropBelow = indent; continue; }
-    if (m[4] && isCredentialField(el)) { out.push(rline.slice(0, rline.length - m[4].length) + ': <redacted>'); continue; }
-    // Drop a value that just repeats the accessible name (Playwright renders `textbox "X": X` → the reported "X X" dup).
-    if (m[4]) { const val = m[4].replace(/^:\s*/, '').trim(); if (val && rline.includes('"' + val + '"')) rline = rline.slice(0, rline.length - m[4].length); }
-    out.push(rline);
-  }
-  annotatedRefs = [...elements.values()].map(stableRefOf);
+    let dropBelow: number | null = null; // indent depth of a dropped (offscreen) node: its deeper children go too
+    for (const line of raw.split('\n')) {
+      const indent = line.length - line.trimStart().length;
+      if (dropBelow !== null) { if (indent > dropBelow) continue; dropBelow = null; }
+      const m = ARIA_REF_LINE.exec(line);
+      if (!m) { out.push(line); continue; }
+      const el = elements.get(m[2])!;
+      // pin the line to the element's stable ref (identity is independent of the viewport filter below)
+      const empty = !m[4] && !m[1].includes(' "') && isEmptySlot(el);
+      const hints = stateHints(el, empty);
+      const closing = hints && m[3].endsWith("'") ? m[3].slice(0, -1) + hints + "'" : m[3] + hints;
+      const ref = stableRefOf(el);
+      const shown = /^\s*-\s'?([\w-]+)(?: "((?:[^"\\]|\\.)*)")?/.exec(m[1]);
+      if (shown) {
+        let name = '';
+        try { name = shown[2] ? JSON.parse(`"${shown[2]}"`) : ''; } catch { /* not a JSON string: no re-find */ }
+        refShown.delete(ref); refShown.set(ref, { role: shown[1], name });
+        if (refShown.size > 5000) refShown.delete(refShown.keys().next().value!);
+      }
+      let rline = m[1] + ref + closing + (m[4] ?? '');
+      // a ref opens that branch even when it is off screen; viewport is not a page of the tree.
+      // An empty slot has no box of its own: it is on screen where its record is.
+      if (args.viewport && !args.ref && !intersectsViewport(empty && el.parentElement ? el.parentElement : el)) { dropBelow = indent; continue; }
+      if (m[4] && isCredentialField(el)) { out.push(rline.slice(0, rline.length - m[4].length) + ': <redacted>'); continue; }
+      // Drop a value that just repeats the accessible name (Playwright renders `textbox "X": X` → the reported "X X" dup).
+      if (m[4]) { const val = m[4].replace(/^:\s*/, '').trim(); if (val && rline.includes('"' + val + '"')) rline = rline.slice(0, rline.length - m[4].length); }
+      out.push(rline);
+    }
+  };
+  for (const target of targets) captureOne(target);
+  annotatedRefs = [...inAx].map(stableRefOf);
   // AX snapshots omit hidden file controls. Include them as addressable upload targets.
-  const inAx = new Set(elements.values());
-  const missingFiles = [...(root instanceof HTMLInputElement && root.type === 'file' ? [root] : []), ...root.querySelectorAll<HTMLInputElement>('input[type=file]')].filter((el) => !inAx.has(el));
+  const missingFiles = [...(root instanceof HTMLInputElement && root.type === 'file' ? [root] : []), ...(query('css=input[type=file]', root) as HTMLInputElement[])].filter((el) => !inAx.has(el));
   for (const input of missingFiles.slice(0, 20)) {
     const label = input.labels?.[0]?.textContent?.trim() || input.getAttribute('aria-label') || input.name || 'file upload';
     const hidden = !is(input, 'visible') || !intersectsViewport(input);
@@ -911,8 +995,9 @@ export function aria(args: AriaArgs = {}): string {
   }
   if (missingFiles.length > 20) out.push(`- ${missingFiles.length - 20} more file inputs omitted`);
   // the plugin always ends its state with the focused element; ours names the focused ref so the next action can target it
-  const active = document.activeElement;
-  const focusRef = active && active !== document.body && root.contains(active) ? ariaRefOf(active) : null;
+  let active: Element | null = document.activeElement;
+  while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+  const focusRef = active && active !== document.body && active !== document.documentElement && containsCrossShadow(root, active) ? ariaRefOf(active) : null;
   return out.join('\n') + (focusRef ? `\nFocused: [ref=${focusRef}]` : '');
 }
 
@@ -1018,10 +1103,10 @@ export function findByQuery(args: { query: string; limit: number }): QueryFindRe
 
 /** The element under a viewport point and up to three ancestors: turns visual evidence into locators. */
 export function elementAt(args: { x: number; y: number }): ElementAtResult {
-  const el = document.elementFromPoint(args.x, args.y);
+  const el = deepElementFromPoint(args.x, args.y);
   if (!el) return { matches_n: 0, entries: [] };
   const chain: Element[] = []; let n: Element | null = el;
-  while (n && n !== document.body && chain.length < 4) { chain.push(n); n = n.parentElement; }
+  while (n && n !== document.body && n !== document.documentElement && chain.length < 4) { chain.push(n); n = n.parentElement ?? ((n.getRootNode() as ShadowRoot).host || null); }
   return { matches_n: chain.length, entries: chain.map(describe) };
 }
 
@@ -1032,6 +1117,7 @@ export function annotate(): number {
   resetRefsIfEngineChanged();
   const layer = document.createElement('div');
   layer.id = ANNOTATE_ID;
+  layer.setAttribute('aria-hidden', 'true');
   layer.setAttribute('style', 'all:initial;position:fixed;inset:0;z-index:2147483645;pointer-events:none;font:11px/1 -apple-system,Segoe UI,Arial,sans-serif;');
   let count = 0;
   for (const ref of annotatedRefs) {
@@ -1070,7 +1156,7 @@ export function check(args: CheckArgs): CheckResult {
     if (!element && !visibilityOnly) failed.push('target matches nothing');
   }
   if (args.selector === undefined || element) {
-    const root = element ?? document.body;
+    const root = element ?? document.documentElement ?? document.body;
     const content = element && isCredentialField(element) ? '<redacted>' : root ? shownText(root) : '';
     if (args.text !== undefined || args.notText !== undefined) {
       actual.text = content.slice(0, 1000);
@@ -1199,7 +1285,7 @@ export function locatorQuery(args: { selector: string; op: string; name?: string
   return { error: { code: 'invalid_args', message: `unknown locator query ${op}` } };
 }
 
-export const api = { locatorQuery, check, resolve, resolveUpload, fileSelectionCount, pointInfo, focus, readValue, fill, isChecked, select, caretToEnd, actionTarget, clearActionTarget, activity, contentProbe, closedShadowCandidates, adoptShadowRoot, frameProbe, frameElement, clearFrameProbe, aria, observeFrame, visibleDom, readElement, find, findByQuery, elementAt, annotate, unannotate, armClickProbe, readClickProbe, domClick, readText, secretValues };
+export const api = { locatorQuery, check, resolve, resolveUpload, fileSelectionCount, pointInfo, focus, readValue, fill, isChecked, select, caretToEnd, actionTarget, clearActionTarget, activity, contentProbe, closedShadowCandidates, adoptShadowRoot, frameElements, frameProbe, frameAtPoint, frameElement, clearFrameProbe, aria, observeFrame, visibleDom, readElement, find, findByQuery, elementAt, annotate, unannotate, armClickProbe, readClickProbe, domClick, readText, secretValues };
 export type PageApi = typeof api;
 
 (globalThis as any)[PAGE_GLOBAL] = api;

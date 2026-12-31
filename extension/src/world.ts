@@ -45,6 +45,7 @@ export function forgetTab(tabId: number): void {
   for (const k of [...contexts.keys()]) if (k.startsWith(`${tabId}:`)) contexts.delete(k);
   for (const k of [...mainContexts.keys()]) if (k.startsWith(`${tabId}:`)) mainContexts.delete(k);
   for (const k of [...frameHosts.keys()]) if (k.startsWith(`${tabId}:`)) frameHosts.delete(k);
+  for (const k of [...frameOwnerTarget.keys()]) if (k.startsWith(`${tabId}:`)) frameOwnerTarget.delete(k);
 }
 
 async function mainFrameId(tabId: number): Promise<string> {
@@ -71,14 +72,27 @@ async function evaluateIn(tabId: number, contextId: number, expression: string, 
 }
 
 const frameHosts = new Map<string, 'target' | 'root'>();
+/** For an in-process child frame hosted inside an OOPIF: maps `${tabId}:${childFrameId}` to the owning OOPIF targetId. */
+const frameOwnerTarget = new Map<string, string>();
+
+export function noteFrameSessionOwner(tabId: number, childFrameId: string, ownerTargetId: string): void {
+  frameOwnerTarget.set(key(tabId, childFrameId), ownerTargetId);
+}
+export function frameSessionOwner(tabId: number, frameId: string | null): string | null {
+  if (frameId === null) return null;
+  const k = key(tabId, frameId);
+  if (frameHosts.get(k) === 'target') return frameId;
+  return frameOwnerTarget.get(k) ?? null;
+}
 
 /**
- * Send a command for a child frame: to the frame's own target when it is out-of-process, otherwise to the tab's root
- * session (in-process cross-origin frames such as data:/sandboxed srcdoc/same-site have no target but accept
- * Page.createIsolatedWorld and Runtime.evaluate by frameId/contextId there).
+ * Send a command for a child frame: to the frame's own target when it is out-of-process, to its owning OOPIF target
+ * when it is an in-process child of an OOPIF, otherwise to the tab's root session.
  */
 export async function frameCall(tabId: number, frameId: string, method: string, params: Record<string, unknown>, aggressive: boolean, timeoutMs?: number): Promise<unknown> {
   const k = key(tabId, frameId);
+  const owner = frameOwnerTarget.get(k);
+  if (owner) return executor.sendCommandInFrameTarget(tabId, owner, method, params, aggressive, timeoutMs);
   let host = frameHosts.get(k);
   // only a positive answer is cached: an OOPIF may auto-attach a moment after its frame appears, so 'root' is re-checked each time
   if (!host) { host = (await executor.hasFrameTarget(tabId, frameId, aggressive)) ? 'target' : 'root'; if (host === 'target') frameHosts.set(k, host); }
