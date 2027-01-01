@@ -460,6 +460,16 @@ export class SessionManager {
     void this.persist();
   }
 
+  /** Whether an unmarked agent tab should be handed to the user rather than closed when its session disappears unexpectedly. */
+  private async keepOnClose(tabId: number): Promise<boolean> {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) return false;
+    if (tab.active || tab.pinned) return true;
+    if (tab.splitViewId === undefined || tab.splitViewId === -1) return false;
+    const active = await chrome.tabs.query({ active: true }).catch(() => []);
+    return shownIn(active)(tab);
+  }
+
   async finalize(s: Session, keep: Array<{ page: string; status: 'deliverable' | 'handoff' }>, closing = false): Promise<{ closed: string[]; released: string[]; retained: string[]; failed: Array<{ page: string; reason: string }> }> {
     const closed: string[] = []; const released: string[] = []; const retained: string[] = []; const failed: Array<{ page: string; reason: string }> = [];
     const keepByTab = new Map<number, 'deliverable' | 'handoff'>();
@@ -477,7 +487,8 @@ export class SessionManager {
         lease.state = 'handoff'; lease.mark = 'handoff';
         retained.push(page); continue;
       }
-      const op = status === 'deliverable' || status === 'handoff' || lease.origin === 'user' ? 'release' : 'close';
+      const keepVisible = closing && status !== 'deliverable' && status !== 'handoff' && lease.origin !== 'user' && await this.keepOnClose(lease.tabId);
+      const op = status === 'deliverable' || status === 'handoff' || lease.origin === 'user' || keepVisible ? 'release' : 'close';
       try {
         await this.endTab(s, lease.tabId, op);
         if (op === 'close') closed.push(page); else released.push(page);

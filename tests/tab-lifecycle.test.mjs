@@ -133,4 +133,32 @@ describe('leftover agent tabs and conditional close', () => {
     const [plain] = (await manager.listUserTabs()).items;
     expect(plain).not.toHaveProperty('origin'); expect(plain).not.toHaveProperty('pinned'); expect(plain).not.toHaveProperty('visible');
   });
+
+  it('releases active, visible (split-view), and pinned agent tabs instead of closing them on disconnect, while keeping explicit finish unchanged', async () => {
+    const { tabs, open, manager } = await setup();
+    open.set(4, { id: 4, url: 'https://example.com/4', title: 'T4', windowId: 1, active: false, pinned: true, groupId: -1 });
+    open.set(5, { id: 5, url: 'https://example.com/5', title: 'T5', windowId: 1, active: false, pinned: false, groupId: -1 });
+    Object.assign(open.get(1), { active: true, splitViewId: 7 });
+    open.get(2).splitViewId = 7; // visible via split view with tab 1
+    // Explicit finish (closing = false) still closes unmarked agent tabs even if active, visible, or pinned.
+    const explicit = manager.get('explicit');
+    await manager.adoptCreatedTab(explicit, open.get(2));
+    await manager.adoptCreatedTab(explicit, open.get(4));
+    expect(await manager.finalize(explicit, [])).toEqual({ closed: ['2', '4'], released: [], retained: [], failed: [] });
+    expect(tabs.remove.mock.calls).toEqual([[2], [4]]);
+
+    // Recreate tabs and test unexpected session close (closing = true).
+    tabs.remove.mockClear();
+    open.set(2, { id: 2, url: 'https://example.com/2', title: 'T2', windowId: 1, active: false, pinned: false, splitViewId: 7, groupId: 10 });
+    open.set(4, { id: 4, url: 'https://example.com/4', title: 'T4', windowId: 1, active: false, pinned: true, groupId: 10 });
+    open.get(1).groupId = 10;
+    open.get(3).groupId = 10; // hidden, not pinned
+    const disc = manager.get('disconnect');
+    disc.groupId = 10;
+    for (const id of [1, 2, 3, 4]) await manager.adoptCreatedTab(disc, open.get(id));
+    expect(await manager.finalize(disc, [], true)).toEqual({ closed: ['3'], released: ['1', '2', '4'], retained: [], failed: [] });
+    expect(tabs.remove.mock.calls).toEqual([[3]]);
+    expect(tabs.ungroup.mock.calls).toEqual([[1], [2], [4]]);
+    expect(await origins(manager)).toEqual({ 1: 'user', 2: 'user', 4: 'user', 5: 'user' });
+  });
 });
